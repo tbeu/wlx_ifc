@@ -1,0 +1,6 @@
+[plugininstall]
+description=IFC Viewer
+type=wlx
+file=ifcViewer.wlx
+defaultdir=ifcViewer
+version=1.0.0.1

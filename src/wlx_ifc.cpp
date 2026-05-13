@@ -1,0 +1,1622 @@
+/* wlx_ifc — Total Commander Lister plugin for IFC files
+ * Renders 3-D IFC building geometry via OpenGL using the web-ifc library.
+ */
+
+#include <windows.h>
+#include <windowsx.h>
+#include <wincodec.h>
+#include <GL/gl.h>
+#include <GL/glu.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <glm/glm.hpp>
+#include <spdlog/spdlog.h>
+
+#include <mz.h>
+#include <mz_strm.h>
+#include <mz_zip.h>
+#include <mz_zip_rw.h>
+
+#include "parsing/IfcLoader.h"
+#include "schema/IfcSchemaManager.h"
+#include "schema/ifc-schema.h"
+#include "geometry/IfcGeometryProcessor.h"
+#include "geometry/representation/geometry.h"
+#include "geometry/representation/IfcGeometry.h"
+
+#include "listplug.h"
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+
+// Map of filename (lowercase) -> file data, populated from IFCZIP archives
+using ZipResourceMap = std::unordered_map<std::string, std::vector<uint8_t>>;
+
+/* ------------------------------------------------------------------ */
+/*  globals                                                           */
+/* ------------------------------------------------------------------ */
+
+extern HINSTANCE g_hInst;
+static const wchar_t* WND_CLASS = L"WlxIfcGLWndClass";
+static bool g_classRegistered = false;
+static const UINT WM_IFC_LOAD_DONE = WM_APP + 1;
+
+/* ------------------------------------------------------------------ */
+/*  IFC model data                                                    */
+/* ------------------------------------------------------------------ */
+
+struct IFCModelMesh
+{
+    std::vector<float> vertices; // interleaved: x,y,z, nx,ny,nz per vertex
+    std::vector<float> texCoords; // interleaved: u,v per vertex (empty if no texture)
+    std::vector<uint32_t> indices;
+    float color[4];
+    uint32_t geomExpressID = 0;        // source geometry expressID for texture matching
+    GLuint glTexID = 0;                // OpenGL texture name (0 = no texture)
+    // Decoded RGBA pixels awaiting GL upload (decoded during loading with COM active)
+    std::vector<uint8_t> pendingPixels;
+    UINT pendingTexW = 0, pendingTexH = 0;
+};
+
+struct IFCModel
+{
+    std::vector<IFCModelMesh> meshes;
+    glm::dvec3 bboxMin{1e30};
+    glm::dvec3 bboxMax{-1e30};
+    glm::dvec3 center{0.0};
+    double radius = 1.0;
+
+    void clear()
+    {
+        meshes.clear();
+        bboxMin = glm::dvec3(1e30);
+        bboxMax = glm::dvec3(-1e30);
+        center  = glm::dvec3(0.0);
+        radius  = 1.0;
+    }
+
+    void deleteTextures()
+    {
+        for (auto& m : meshes)
+            if (m.glTexID) { glDeleteTextures(1, &m.glTexID); m.glTexID = 0; }
+    }
+
+    void computeBounds()
+    {
+        if (bboxMin.x > bboxMax.x)
+        {
+            center = glm::dvec3(0.0);
+            radius = 1.0;
+            return;
+        }
+        center = (bboxMin + bboxMax) * 0.5;
+        glm::dvec3 ext = bboxMax - bboxMin;
+        radius = glm::length(ext) * 0.5;
+        if (radius < 1e-6)
+            radius = 1.0;
+    }
+};
+
+// Preview bitmap loading with timeout support.
+// The event + model live in a shared_ptr so the detached thread can safely
+// outlive the caller without use-after-free.
+struct PreviewLoadResult {
+    IFCModel model;
+    bool success = false;
+    HANDLE hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~PreviewLoadResult() { if (hEvent) CloseHandle(hEvent); }
+};
+
+/* ------------------------------------------------------------------ */
+/*  PNG / image loading via WIC                                       */
+/* ------------------------------------------------------------------ */
+
+// Decode image bytes (PNG, JPEG, etc.) into a 32-bit RGBA pixel buffer.
+// Returns true on success; outWidth/outHeight are set, outPixels is filled.
+static bool DecodeImageToRGBA(const void* data, size_t dataLen,
+                              std::vector<uint8_t>& outPixels,
+                              UINT& outWidth, UINT& outHeight)
+{
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    bool ok = false;
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                 CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) goto cleanup;
+
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = stream->InitializeFromMemory(
+        const_cast<BYTE*>(static_cast<const BYTE*>(data)),
+        static_cast<DWORD>(dataLen));
+    if (FAILED(hr)) goto cleanup;
+
+    hr = factory->CreateDecoderFromStream(stream, nullptr,
+                                          WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = decoder->GetFrame(0, &frame);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = factory->CreateFormatConverter(&converter);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
+                               WICBitmapDitherTypeNone, nullptr, 0.0,
+                               WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) goto cleanup;
+
+    converter->GetSize(&outWidth, &outHeight);
+    outPixels.resize(outWidth * outHeight * 4);
+    hr = converter->CopyPixels(nullptr, outWidth * 4,
+                               static_cast<UINT>(outPixels.size()),
+                               outPixels.data());
+    ok = SUCCEEDED(hr);
+
+cleanup:
+    if (converter) converter->Release();
+    if (frame)     frame->Release();
+    if (decoder)   decoder->Release();
+    if (stream)    stream->Release();
+    if (factory)   factory->Release();
+    return ok;
+}
+
+// Decode a hex-encoded binary string (as found in IFCBLOBTEXTURE raster data)
+// into raw bytes.
+static std::vector<uint8_t> HexDecode(const std::string& hex)
+{
+    std::vector<uint8_t> bytes;
+    bytes.reserve(hex.size() / 2);
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+    {
+        unsigned int val = 0;
+        char buf[3] = { hex[i], hex[i + 1], '\0' };
+        if (sscanf_s(buf, "%02x", &val) == 1)
+            bytes.push_back(static_cast<uint8_t>(val));
+    }
+    return bytes;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Texture info parsed from IFC                                      */
+/* ------------------------------------------------------------------ */
+
+struct TexMapInfo
+{
+    uint32_t faceSetID = 0;           // the IFCTRIANGULATEDFACESET expressID
+    std::vector<float> uvList;        // flat list of UV coords from IFCTEXTUREVERTEXLIST (u0,v0,u1,v1,...)
+    std::vector<uint32_t> uvIndices;  // flat list of UV indices per triangle (3 per tri, 1-based)
+    std::vector<uint8_t> imageData;   // decoded image bytes (PNG/JPEG raw file data)
+    std::wstring imageURL;            // external image path (for IFCIMAGETEXTURE)
+    // Pre-decoded RGBA pixels (for IFCPIXELTEXTURE — bypasses WIC)
+    std::vector<uint8_t> rgbaPixels;
+    uint32_t pixelW = 0, pixelH = 0;
+};
+
+// Extract the double-quoted binary hex value from a raw IFC entity line.
+// STEP Part 21 binary encoding: "<padding-indicator><hex-chars>"
+static std::string ExtractBlobHex(const std::string& content, uint32_t expressID)
+{
+    // Search for #<id>=IFCBLOBTEXTURE(...,"<hex>");
+    std::string tag = "#" + std::to_string(expressID) + "=";
+    auto pos = content.find(tag);
+    if (pos == std::string::npos) return {};
+    // Find the last double-quote-delimited value in this entity line
+    auto lineEnd = content.find(';', pos);
+    if (lineEnd == std::string::npos) lineEnd = content.size();
+    // Find the last '"..."' pair before the semicolon
+    auto lastDQ = content.rfind('"', lineEnd);
+    if (lastDQ == std::string::npos || lastDQ <= pos) return {};
+    auto openDQ = content.rfind('"', lastDQ - 1);
+    if (openDQ == std::string::npos || openDQ <= pos) return {};
+    std::string hex = content.substr(openDQ + 1, lastDQ - openDQ - 1);
+    // First char is the STEP binary padding indicator — skip it
+    if (!hex.empty()) hex = hex.substr(1);
+    return hex;
+}
+
+// Extract IFCPIXELTEXTURE pixel data directly from raw IFC content.
+// Returns true and fills rgbaPixels/w/h on success.
+static bool ExtractPixelTexture(const std::string& content, uint32_t expressID,
+                                std::vector<uint8_t>& rgbaPixels,
+                                uint32_t& outW, uint32_t& outH)
+{
+    std::string tag = "#" + std::to_string(expressID) + "=";
+    auto pos = content.find(tag);
+    if (pos == std::string::npos) return false;
+
+    auto lineEnd = content.find(';', pos);
+    if (lineEnd == std::string::npos) lineEnd = content.size();
+
+    // Find "IFCPIXELTEXTURE(" and skip to the arguments
+    auto parenPos = content.find('(', pos);
+    if (parenPos == std::string::npos || parenPos >= lineEnd) return false;
+
+    // Arguments: RepeatS, RepeatT, Mode, TextureTransform, Parameter, Width, Height, ColourComponents, (Pixel...)
+    // We need to skip the first 5 args (comma-separated), then read Width, Height, ColourComponents
+    size_t cur = parenPos + 1;
+    int commaCount = 0;
+    int parenDepth = 0;
+    // Skip first 5 arguments
+    while (cur < lineEnd && commaCount < 5)
+    {
+        char c = content[cur];
+        if (c == '(' ) parenDepth++;
+        else if (c == ')') parenDepth--;
+        else if (c == ',' && parenDepth == 0) commaCount++;
+        cur++;
+    }
+
+    // Parse Width
+    uint32_t w = 0, h = 0, colComp = 0;
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
+        w = w * 10 + (content[cur++] - '0');
+    // Skip comma
+    while (cur < lineEnd && content[cur] != ',') cur++;
+    cur++; // skip ','
+
+    // Parse Height
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
+        h = h * 10 + (content[cur++] - '0');
+    while (cur < lineEnd && content[cur] != ',') cur++;
+    cur++;
+
+    // Parse ColourComponents
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
+        colComp = colComp * 10 + (content[cur++] - '0');
+
+    if (w == 0 || h == 0 || colComp == 0 || colComp > 4) return false;
+
+    // Now extract all double-quoted binary values from the pixel list
+    rgbaPixels.clear();
+    rgbaPixels.reserve(w * h * 4);
+    while (cur < lineEnd)
+    {
+        auto dq1 = content.find('"', cur);
+        if (dq1 == std::string::npos || dq1 >= lineEnd) break;
+        auto dq2 = content.find('"', dq1 + 1);
+        if (dq2 == std::string::npos || dq2 >= lineEnd) break;
+
+        // Extract hex between quotes, skip first char (padding indicator)
+        std::string pixHex = content.substr(dq1 + 2, dq2 - dq1 - 2); // +2 skips '"' and padding char
+        auto bytes = HexDecode(pixHex);
+
+        uint8_t r = 0, g = 0, b = 0, a = 255;
+        if (colComp == 1 && bytes.size() >= 1)
+            r = g = b = bytes[0];
+        else if (colComp == 2 && bytes.size() >= 2)
+            { r = g = b = bytes[0]; a = bytes[1]; }
+        else if (colComp == 3 && bytes.size() >= 3)
+            { r = bytes[0]; g = bytes[1]; b = bytes[2]; }
+        else if (colComp == 4 && bytes.size() >= 4)
+            { r = bytes[0]; g = bytes[1]; b = bytes[2]; a = bytes[3]; }
+
+        rgbaPixels.push_back(r);
+        rgbaPixels.push_back(g);
+        rgbaPixels.push_back(b);
+        rgbaPixels.push_back(a);
+
+        cur = dq2 + 1;
+    }
+
+    outW = w;
+    outH = h;
+    return rgbaPixels.size() == w * h * 4;
+}
+
+// Parse texture data from the IFC file for all IFCINDEXEDTRIANGLETEXTUREMAP entities.
+static std::vector<TexMapInfo> ParseTextureMaps(
+    webifc::parsing::IfcLoader& loader,
+    const std::wstring& ifcDir,
+    const std::string& fileContent,
+    const ZipResourceMap* zipResources = nullptr)
+{
+    std::vector<TexMapInfo> result;
+
+    auto texMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCINDEXEDTRIANGLETEXTUREMAP);
+    for (uint32_t tmID : texMapIDs)
+    {
+        TexMapInfo info;
+
+        // Arg 0: Maps — set of texture refs, e.g. (#35)
+        loader.MoveToArgumentOffset(tmID, 0);
+        auto texRefs = loader.GetSetArgument();
+        uint32_t textureID = 0;
+        if (!texRefs.empty())
+            textureID = loader.GetRefArgument(texRefs[0]);
+
+        // Arg 1: MappedTo — ref to IFCTRIANGULATEDFACESET
+        loader.MoveToArgumentOffset(tmID, 1);
+        info.faceSetID = loader.GetRefArgument();
+
+        // Arg 2: TexCoords — ref to IFCTEXTUREVERTEXLIST
+        loader.MoveToArgumentOffset(tmID, 2);
+        uint32_t texVertListID = loader.GetRefArgument();
+
+        // Arg 3: TexCoordIndex — list of triples ((1,2,3),(1,3,4),...)
+        // Each triple is a SET_BEGIN with 3 INTEGERs
+        loader.MoveToArgumentOffset(tmID, 3);
+        {
+            auto tt = loader.GetTokenType();
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+            {
+                // Read triples until SET_END
+                while (true)
+                {
+                    tt = loader.GetTokenType();
+                    if (tt == webifc::parsing::IfcTokenType::SET_END)
+                        break;
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+                    {
+                        // read 3 integers
+                        for (int k = 0; k < 3; k++)
+                        {
+                            loader.GetTokenType(); // consume INTEGER token type
+                            loader.StepBack();
+                            info.uvIndices.push_back(static_cast<uint32_t>(loader.GetIntArgument()));
+                        }
+                        loader.GetTokenType(); // consume SET_END of the triple
+                    }
+                }
+            }
+        }
+
+        // Parse IFCTEXTUREVERTEXLIST — Arg 0: list of 2D points
+        loader.MoveToArgumentOffset(texVertListID, 0);
+        {
+            auto tt = loader.GetTokenType();
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+            {
+                while (true)
+                {
+                    tt = loader.GetTokenType();
+                    if (tt == webifc::parsing::IfcTokenType::SET_END)
+                        break;
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+                    {
+                        // read 2 REALs
+                        for (int k = 0; k < 2; k++)
+                        {
+                            loader.GetTokenType();
+                            loader.StepBack();
+                            info.uvList.push_back(static_cast<float>(loader.GetDoubleArgument()));
+                        }
+                        loader.GetTokenType(); // SET_END
+                    }
+                }
+            }
+        }
+
+        // Parse texture image data
+        if (textureID != 0 && loader.IsValidExpressID(textureID))
+        {
+            uint32_t texType = loader.GetLineType(textureID);
+
+            if (texType == webifc::schema::IFCIMAGETEXTURE)
+            {
+                // Arg 5: URLReference (string)
+                loader.MoveToArgumentOffset(textureID, 5);
+                std::string url = loader.GetDecodedStringArgument();
+                // Build full path relative to IFC file directory
+                std::filesystem::path imgPath(url);
+                if (imgPath.is_relative())
+                    imgPath = std::filesystem::path(ifcDir) / imgPath;
+                info.imageURL = imgPath.wstring();
+
+                // Try ZIP resources first, then filesystem
+                bool found = false;
+                if (zipResources)
+                {
+                    // Normalize to forward slashes and lowercase for lookup
+                    std::string key = url;
+                    for (auto& ch : key) { if (ch == '\\') ch = '/'; ch = static_cast<char>(tolower(static_cast<unsigned char>(ch))); }
+                    // Also try just the filename part
+                    auto slash = key.rfind('/');
+                    std::string nameOnly = (slash != std::string::npos) ? key.substr(slash + 1) : key;
+                    auto it = zipResources->find(nameOnly);
+                    if (it == zipResources->end()) it = zipResources->find(key);
+                    if (it != zipResources->end())
+                    {
+                        info.imageData = it->second;
+                        found = true;
+                    }
+                }
+                if (!found)
+                {
+                    std::ifstream imgFile(imgPath, std::ios::binary);
+                    if (imgFile)
+                    {
+                        imgFile.seekg(0, std::ios::end);
+                        auto imgSize = imgFile.tellg();
+                        imgFile.seekg(0, std::ios::beg);
+                        if (imgSize > 0)
+                        {
+                            info.imageData.resize(static_cast<size_t>(imgSize));
+                            imgFile.read(reinterpret_cast<char*>(info.imageData.data()), imgSize);
+                        }
+                    }
+                }
+            }
+            else if (texType == webifc::schema::IFCBLOBTEXTURE)
+            {
+                // web-ifc tokenizer does not handle STEP binary (double-quoted) values,
+                // so we extract the hex string directly from the raw file content.
+                std::string hexData = ExtractBlobHex(fileContent, textureID);
+                info.imageData = HexDecode(hexData);
+            }
+            else if (texType == webifc::schema::IFCPIXELTEXTURE)
+            {
+                // web-ifc tokenizer does not handle STEP binary (double-quoted) values,
+                // so we extract pixel data directly from the raw file content.
+                ExtractPixelTexture(fileContent, textureID,
+                                    info.rgbaPixels, info.pixelW, info.pixelH);
+            }
+        }
+
+        bool hasTexture = !info.imageData.empty() || !info.rgbaPixels.empty();
+        if (hasTexture && !info.uvList.empty() && !info.uvIndices.empty())
+            result.push_back(std::move(info));
+    }
+
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/*  IFC loading                                                       */
+/* ------------------------------------------------------------------ */
+
+// Extract an IFCZIP archive: returns the .ifc content as a string and
+// populates zipResources with all other files (textures etc.).
+static bool ExtractIfcZip(const wchar_t* zipPath,
+                          std::string& ifcContent,
+                          ZipResourceMap& zipResources)
+{
+    // minizip-ng expects UTF-8 path
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, zipPath, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) return false;
+    std::string utf8Path(utf8Len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, zipPath, -1, utf8Path.data(), utf8Len, nullptr, nullptr);
+
+    void* reader = mz_zip_reader_create();
+    if (!reader) return false;
+
+    bool ok = false;
+    if (mz_zip_reader_open_file(reader, utf8Path.c_str()) == MZ_OK)
+    {
+        int32_t err = mz_zip_reader_goto_first_entry(reader);
+        while (err == MZ_OK)
+        {
+            mz_zip_file* fileInfo = nullptr;
+            if (mz_zip_reader_entry_get_info(reader, &fileInfo) == MZ_OK &&
+                fileInfo->filename && mz_zip_reader_entry_is_dir(reader) != MZ_OK)
+            {
+                int32_t bufLen = mz_zip_reader_entry_save_buffer_length(reader);
+                if (bufLen > 0)
+                {
+                    std::vector<uint8_t> buf(static_cast<size_t>(bufLen));
+                    if (mz_zip_reader_entry_save_buffer(reader, buf.data(), bufLen) == MZ_OK)
+                    {
+                        std::string name(fileInfo->filename);
+                        // Check if this is the .ifc file
+                        std::string entryExt;
+                        auto dot = name.rfind('.');
+                        if (dot != std::string::npos)
+                            entryExt = name.substr(dot + 1);
+                        for (auto& ch : entryExt)
+                            ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+
+                        if (entryExt == "ifc" && ifcContent.empty())
+                        {
+                            ifcContent.assign(reinterpret_cast<char*>(buf.data()), buf.size());
+                            ok = true;
+                        }
+                        else
+                        {
+                            // Store as resource — use lowercase filename as key
+                            std::string key = name;
+                            auto slash = key.rfind('/');
+                            if (slash != std::string::npos) key = key.substr(slash + 1);
+                            auto bslash = key.rfind('\\');
+                            if (bslash != std::string::npos) key = key.substr(bslash + 1);
+                            for (auto& ch : key)
+                                ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                            zipResources[key] = std::move(buf);
+                        }
+                    }
+                }
+            }
+            err = mz_zip_reader_goto_next_entry(reader);
+        }
+        mz_zip_reader_close(reader);
+    }
+    mz_zip_reader_delete(&reader);
+    return ok;
+}
+
+static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
+{
+    // Silence spdlog unless WLX_IFC_LOG environment variable is set
+    if (!GetEnvironmentVariableA("WLX_IFC_LOG", nullptr, 0))
+        spdlog::set_level(spdlog::level::off);
+
+    model.deleteTextures();
+    model.clear();
+
+    std::string content;
+    ZipResourceMap zipResources;
+
+    // Detect .ifczip by extension
+    std::filesystem::path fpath(filePath);
+    std::string ext = fpath.extension().string();
+    for (auto& ch : ext)
+        ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+
+    if (ext == ".ifczip")
+    {
+        if (!ExtractIfcZip(filePath, content, zipResources))
+            return false;
+    }
+    else
+    {
+        // Read entire file into a string buffer
+        std::ifstream file(filePath, std::ios::binary);
+        if (!file)
+            return false;
+
+        file.seekg(0, std::ios::end);
+        auto size = file.tellg();
+        if (size <= 0)
+            return false;
+        file.seekg(0, std::ios::beg);
+
+        content.resize(static_cast<size_t>(size));
+        if (!file.read(content.data(), size))
+            return false;
+        file.close();
+    }
+
+    // Set up web-ifc loader
+    constexpr uint32_t TAPE_SIZE        = 67108864;
+    constexpr uint64_t MEMORY_LIMIT     = 2147483648ULL;
+    constexpr uint32_t LINEWRITER_BUF   = 10000;
+    constexpr uint16_t CIRCLE_SEGMENTS  = 12;
+
+    webifc::schema::IfcSchemaManager schemaManager;
+    webifc::parsing::IfcLoader loader(TAPE_SIZE, MEMORY_LIMIT, LINEWRITER_BUF, schemaManager);
+
+    loader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
+        uint32_t length = static_cast<uint32_t>(
+            (std::min)(content.size() - sourceOffset, destSize));
+        memcpy(dest, &content[sourceOffset], length);
+        return length;
+    });
+
+    // Geometry processor with default tolerances
+    webifc::geometry::IfcGeometryProcessor geometryLoader(
+        loader, schemaManager,
+        CIRCLE_SEGMENTS,
+        /*coordinateToOrigin=*/true,
+        /*TOLERANCE_PLANE_INTERSECTION=*/1.0E-01,
+        /*TOLERANCE_PLANE_DEVIATION=*/3.0E-04,
+        /*TOLERANCE_BACK_DEVIATION_DISTANCE=*/3.0E-04,
+        /*TOLERANCE_INSIDE_OUTSIDE_PERIMETER=*/1.0E-10,
+        /*TOLERANCE_SCALAR_EQUALITY=*/1.0E-04,
+        /*PLANE_REFIT_ITERATIONS=*/10,
+        /*BOOLEAN_UNION_THRESHOLD=*/150);
+
+    // Iterate all IFC element types and collect geometry
+    try
+    {
+    for (auto type : schemaManager.GetIfcElementList())
+    {
+        auto elements = loader.GetExpressIDsWithType(type);
+
+        for (auto expressID : elements)
+        {
+            webifc::geometry::IfcFlatMesh flatMesh;
+            try
+            {
+                flatMesh = geometryLoader.GetFlatMesh(expressID);
+            }
+            catch (...)
+            {
+                continue;
+            }
+
+            for (auto& placed : flatMesh.geometries)
+            {
+                webifc::geometry::IfcGeometry* geom = nullptr;
+                try
+                {
+                    geom = &geometryLoader.GetGeometry(placed.geometryExpressID);
+                }
+                catch (...)
+                {
+                    continue;
+                }
+
+                if (geom->vertexData.empty() || geom->indexData.empty())
+                    continue;
+
+                IFCModelMesh mesh;
+                mesh.color[0] = static_cast<float>(placed.color.r);
+                mesh.color[1] = static_cast<float>(placed.color.g);
+                mesh.color[2] = static_cast<float>(placed.color.b);
+                mesh.color[3] = static_cast<float>(placed.color.a);
+
+                // Transform vertices by placed.transformation and collect
+                const glm::dmat4& xform = placed.transformation;
+                const glm::dmat3 normalMat = glm::transpose(glm::inverse(glm::dmat3(xform)));
+                size_t vertCount = geom->vertexData.size() / 6;
+
+                mesh.vertices.resize(vertCount * 6);
+                for (size_t v = 0; v < vertCount; v++)
+                {
+                    glm::dvec4 pos(geom->vertexData[v * 6 + 0],
+                                   geom->vertexData[v * 6 + 1],
+                                   geom->vertexData[v * 6 + 2], 1.0);
+                    glm::dvec3 nor(geom->vertexData[v * 6 + 3],
+                                   geom->vertexData[v * 6 + 4],
+                                   geom->vertexData[v * 6 + 5]);
+
+                    glm::dvec4 tpos = xform * pos;
+                    glm::dvec3 tnor = glm::normalize(normalMat * nor);
+
+                    mesh.vertices[v * 6 + 0] = static_cast<float>(tpos.x);
+                    mesh.vertices[v * 6 + 1] = static_cast<float>(tpos.y);
+                    mesh.vertices[v * 6 + 2] = static_cast<float>(tpos.z);
+                    mesh.vertices[v * 6 + 3] = static_cast<float>(tnor.x);
+                    mesh.vertices[v * 6 + 4] = static_cast<float>(tnor.y);
+                    mesh.vertices[v * 6 + 5] = static_cast<float>(tnor.z);
+
+                    // Expand bounding box
+                    model.bboxMin = glm::min(model.bboxMin, glm::dvec3(tpos));
+                    model.bboxMax = glm::max(model.bboxMax, glm::dvec3(tpos));
+                }
+
+                mesh.indices = geom->indexData;
+                mesh.geomExpressID = placed.geometryExpressID;
+                model.meshes.push_back(std::move(mesh));
+            }
+        }
+    }
+    } // end try
+    catch (const std::bad_alloc&)
+    {
+        // Out of memory — keep whatever meshes we managed to load
+    }
+
+    // --- Parse texture maps and assign UV data to meshes ---
+    std::wstring ifcDir;
+    {
+        std::filesystem::path p(filePath);
+        ifcDir = p.parent_path().wstring();
+    }
+
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const ZipResourceMap* pZipRes = zipResources.empty() ? nullptr : &zipResources;
+    auto texMaps = ParseTextureMaps(loader, ifcDir, content, pZipRes);
+
+    for (auto& tm : texMaps)
+    {
+        // Find the mesh(es) whose geometry expressID matches the texture map's faceSetID
+        for (auto& mesh : model.meshes)
+        {
+            if (mesh.geomExpressID != tm.faceSetID)
+                continue;
+
+            // web-ifc's IFCTRIANGULATEDFACESET processing calls AddFace() per triangle,
+            // producing 3 new vertices per triangle (flat indices 0,1,2,3,4,5,...).
+            // The UV index triples in tm.uvIndices correspond 1:1 with the face triangles.
+            size_t triCount = mesh.indices.size() / 3;
+            size_t uvTriCount = tm.uvIndices.size() / 3;
+            size_t vertCount = mesh.vertices.size() / 6;
+
+            if (uvTriCount != triCount)
+                continue; // mismatch — skip
+
+            mesh.texCoords.resize(vertCount * 2, 0.0f);
+            size_t uvListSize = tm.uvList.size() / 2;
+
+            for (size_t tri = 0; tri < triCount; tri++)
+            {
+                for (int k = 0; k < 3; k++)
+                {
+                    uint32_t vertIdx = mesh.indices[tri * 3 + k];
+                    uint32_t uvIdx = tm.uvIndices[tri * 3 + k] - 1; // 1-based → 0-based
+
+                    if (uvIdx < uvListSize && vertIdx < vertCount)
+                    {
+                        mesh.texCoords[vertIdx * 2 + 0] = tm.uvList[uvIdx * 2 + 0];
+                        mesh.texCoords[vertIdx * 2 + 1] = tm.uvList[uvIdx * 2 + 1];
+                    }
+                }
+            }
+
+            // Use pre-decoded RGBA pixels (IFCPIXELTEXTURE) or decode via WIC
+            if (!tm.rgbaPixels.empty() && tm.pixelW > 0 && tm.pixelH > 0)
+            {
+                mesh.pendingPixels = tm.rgbaPixels;
+                mesh.pendingTexW = tm.pixelW;
+                mesh.pendingTexH = tm.pixelH;
+            }
+            else if (!tm.imageData.empty())
+            {
+                UINT tw = 0, th = 0;
+                std::vector<uint8_t> pixels;
+                if (DecodeImageToRGBA(tm.imageData.data(), tm.imageData.size(),
+                                     pixels, tw, th))
+                {
+                    mesh.pendingPixels = std::move(pixels);
+                    mesh.pendingTexW = tw;
+                    mesh.pendingTexH = th;
+                }
+            }
+        }
+    }
+
+    CoUninitialize();
+
+    // Release the (potentially large) file content buffer
+    content.clear();
+    content.shrink_to_fit();
+
+    model.computeBounds();
+    return !model.meshes.empty();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Per-window state                                                  */
+/* ------------------------------------------------------------------ */
+
+struct PluginState
+{
+    IFCModel model;
+
+    // OpenGL context
+    HGLRC hGLRC = nullptr;
+    HDC   hDC   = nullptr;
+
+    // Camera
+    float rotX = 30.0f, rotY = -45.0f;
+    float zoom = 1.0f;
+    float panX = 0.0f, panY = 0.0f;
+    int   width = 1, height = 1;
+
+    // Drag state
+    bool  dragging = false;
+    int   dragButton = 0; // 1=left, 2=middle, 3=right
+    POINT dragStart{};
+    float dragRotX = 0, dragRotY = 0;
+    float dragPanX = 0, dragPanY = 0;
+
+    // Background loading
+    std::thread loadThread;
+    // Load state: 0 = running, 1 = cancel requested (destroyer owns cleanup),
+    //             2 = thread done (thread posted message, UI owns cleanup)
+    std::atomic<int> loadState{0};
+    std::atomic<uint32_t> loadGen{0}; // generation counter to discard stale messages
+    bool loading = false;    // true while background thread is running
+    bool loadFailed = false; // true if loading finished with no geometry
+};
+
+/* ------------------------------------------------------------------ */
+/*  OpenGL helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+static void SetupProjection(PluginState* s)
+{
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+
+    double aspect = (s->height > 0) ? static_cast<double>(s->width) / s->height : 1.0;
+    double dist = s->model.radius * 3.0 / s->zoom;
+    double nearP = dist * 0.01;
+    double farP  = dist * 100.0;
+    gluPerspective(45.0, aspect, nearP, farP);
+
+    glMatrixMode(GL_MODELVIEW);
+}
+
+static void RenderScene(PluginState* s)
+{
+    wglMakeCurrent(s->hDC, s->hGLRC);
+
+    glViewport(0, 0, s->width, s->height);
+    SetupProjection(s);
+
+    glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_COLOR_MATERIAL);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glEnable(GL_NORMALIZE);
+
+    // Light: directional from upper-right-front
+    GLfloat lightAmb[] = {0.15f, 0.15f, 0.15f, 1.0f};
+    GLfloat lightDif[] = {0.85f, 0.85f, 0.85f, 1.0f};
+    glLightfv(GL_LIGHT0, GL_AMBIENT, lightAmb);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, lightDif);
+
+    // Camera transform
+    glLoadIdentity();
+
+    // Set light position in eye-space (after identity, before camera transform)
+    GLfloat lightPos[] = {1.0f, 2.0f, 3.0f, 0.0f};
+    glLightfv(GL_LIGHT0, GL_POSITION, lightPos);
+
+    double dist = s->model.radius * 3.0 / s->zoom;
+    glTranslated(s->panX, s->panY, -dist);
+    glRotatef(s->rotX, 1.0f, 0.0f, 0.0f);
+    glRotatef(s->rotY, 0.0f, 1.0f, 0.0f);
+    glTranslated(-s->model.center.x, -s->model.center.y, -s->model.center.z);
+
+    // Upload any pending textures (must happen in GL context)
+    for (auto& mesh : s->model.meshes)
+    {
+        if (!mesh.pendingPixels.empty() && mesh.glTexID == 0)
+        {
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                         mesh.pendingTexW, mesh.pendingTexH, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, mesh.pendingPixels.data());
+            mesh.glTexID = tex;
+            mesh.pendingPixels.clear();
+            mesh.pendingPixels.shrink_to_fit();
+        }
+    }
+
+    // Draw meshes
+    for (const auto& mesh : s->model.meshes)
+    {
+        if (mesh.indices.empty())
+            continue;
+
+        bool hasTexture = (mesh.glTexID != 0 && !mesh.texCoords.empty());
+
+        if (hasTexture)
+        {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, mesh.glTexID);
+            // Let texture modulate with the lighting color
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        }
+
+        glColor4fv(mesh.color);
+
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+        glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
+
+        if (hasTexture)
+        {
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, 0, mesh.texCoords.data());
+        }
+
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()),
+                       GL_UNSIGNED_INT, mesh.indices.data());
+
+        if (hasTexture)
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+
+        if (hasTexture)
+        {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+
+    glDisable(GL_LIGHTING);
+    glDisable(GL_DEPTH_TEST);
+
+    SwapBuffers(s->hDC);
+}
+
+/* ------------------------------------------------------------------ */
+/*  GL context setup / teardown                                       */
+/* ------------------------------------------------------------------ */
+
+static bool CreateGLContext(HWND hwnd, PluginState* s)
+{
+    s->hDC = GetDC(hwnd);
+    if (!s->hDC)
+        return false;
+
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize      = sizeof(pfd);
+    pfd.nVersion   = 1;
+    pfd.dwFlags    = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+
+    int fmt = ChoosePixelFormat(s->hDC, &pfd);
+    if (!fmt || !SetPixelFormat(s->hDC, fmt, &pfd))
+    {
+        ReleaseDC(hwnd, s->hDC);
+        s->hDC = nullptr;
+        return false;
+    }
+
+    s->hGLRC = wglCreateContext(s->hDC);
+    if (!s->hGLRC)
+    {
+        ReleaseDC(hwnd, s->hDC);
+        s->hDC = nullptr;
+        return false;
+    }
+
+    wglMakeCurrent(s->hDC, s->hGLRC);
+    return true;
+}
+
+static void DestroyGLContext(HWND hwnd, PluginState* s)
+{
+    if (s->hGLRC)
+    {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(s->hGLRC);
+        s->hGLRC = nullptr;
+    }
+    if (s->hDC)
+    {
+        ReleaseDC(hwnd, s->hDC);
+        s->hDC = nullptr;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Camera reset helper                                               */
+/* ------------------------------------------------------------------ */
+
+static void ResetCamera(PluginState* s)
+{
+    s->rotX = 30.0f;
+    s->rotY = -45.0f;
+    s->zoom = 1.0f;
+    s->panX = 0.0f;
+    s->panY = 0.0f;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Window procedure                                                  */
+/* ------------------------------------------------------------------ */
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg)
+    {
+    case WM_SIZE:
+    {
+        if (!s) break;
+        s->width  = LOWORD(lParam);
+        s->height = HIWORD(lParam);
+        if (s->width < 1) s->width = 1;
+        if (s->height < 1) s->height = 1;
+        if (s->hGLRC)
+        {
+            wglMakeCurrent(s->hDC, s->hGLRC);
+            glViewport(0, 0, s->width, s->height);
+            SetupProjection(s);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_PAINT:
+    {
+        if (s && s->loading)
+        {
+            // Show "Loading..." text while background thread is working
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, RGB(200, 200, 200));
+            DrawTextW(hdc, L"Loading...", -1, &rc,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        if (s && s->hGLRC)
+            RenderScene(s);
+        ValidateRect(hwnd, nullptr);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1; // suppress flicker
+
+    /* ---- mouse rotation (left drag) ---- */
+    case WM_LBUTTONDOWN:
+    {
+        if (!s) break;
+        s->dragging = true;
+        s->dragButton = 1;
+        s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        s->dragRotX = s->rotX;
+        s->dragRotY = s->rotY;
+        SetCapture(hwnd);
+        return 0;
+    }
+
+    /* ---- mouse pan (middle or right drag) ---- */
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    {
+        if (!s) break;
+        s->dragging = true;
+        s->dragButton = (msg == WM_MBUTTONDOWN) ? 2 : 3;
+        s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        s->dragPanX = s->panX;
+        s->dragPanY = s->panY;
+        SetCapture(hwnd);
+        return 0;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        if (!s || !s->dragging) break;
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+        int dx = x - s->dragStart.x;
+        int dy = y - s->dragStart.y;
+
+        if (s->dragButton == 1) // rotation
+        {
+            s->rotY = s->dragRotY + dx * 0.5f;
+            s->rotX = s->dragRotX + dy * 0.5f;
+            if (s->rotX > 90.0f) s->rotX = 90.0f;
+            if (s->rotX < -90.0f) s->rotX = -90.0f;
+        }
+        else // pan
+        {
+            float scale = static_cast<float>(s->model.radius * 2.0 / s->height / s->zoom);
+            s->panX = s->dragPanX + dx * scale;
+            s->panY = s->dragPanY - dy * scale;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    case WM_MBUTTONUP:
+    case WM_RBUTTONUP:
+    {
+        if (!s) break;
+        s->dragging = false;
+        ReleaseCapture();
+        return 0;
+    }
+
+    /* ---- mouse wheel zoom ---- */
+    case WM_MOUSEWHEEL:
+    {
+        if (!s) break;
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        float factor = (delta > 0) ? 1.1f : 1.0f / 1.1f;
+        s->zoom *= factor;
+        if (s->zoom < 0.01f) s->zoom = 0.01f;
+        if (s->zoom > 1000.0f) s->zoom = 1000.0f;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    /* ---- double-click: reset view ---- */
+    case WM_LBUTTONDBLCLK:
+    {
+        if (!s) break;
+        s->rotX = 30.0f;
+        s->rotY = -45.0f;
+        s->zoom = 1.0f;
+        s->panX = 0.0f;
+        s->panY = 0.0f;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_IFC_LOAD_DONE:
+    {
+        if (!s) break;
+        // wParam carries the generation of the load that finished.
+        // Ignore stale messages from a previous load.
+        if (static_cast<uint32_t>(wParam) != s->loadGen.load())
+            return 0;
+
+        // Join the background thread
+        if (s->loadThread.joinable())
+            s->loadThread.join();
+        s->loading = false;
+
+        if (s->model.meshes.empty())
+        {
+            s->loadFailed = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        // Now create GL context and render
+        if (!s->hGLRC)
+        {
+            if (!CreateGLContext(hwnd, s))
+            {
+                s->loadFailed = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
+        ResetCamera(s);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_NCDESTROY:
+        if (s)
+        {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            // Try to transition 0 (running) → 1 (cancel).
+            // If successful, the thread will delete s when it finishes.
+            int expected = 0;
+            if (s->loading && s->loadState.compare_exchange_strong(expected, 1))
+            {
+                // Thread is still running — detach; thread will delete s
+                if (s->loadThread.joinable())
+                    s->loadThread.detach();
+            }
+            else
+            {
+                // Thread already finished (state==2) or no thread running
+                if (s->loadThread.joinable())
+                    s->loadThread.join();
+                s->model.deleteTextures();
+                DestroyGLContext(hwnd, s);
+                delete s;
+            }
+        }
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Window class registration                                         */
+/* ------------------------------------------------------------------ */
+
+static void EnsureClassRegistered()
+{
+    if (g_classRegistered)
+        return;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC;
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = g_hInst;
+    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = WND_CLASS;
+
+    if (RegisterClassExW(&wc))
+        g_classRegistered = true;
+}
+
+/* ------------------------------------------------------------------ */
+/*  WLX plugin API                                                    */
+/* ------------------------------------------------------------------ */
+
+// WLX plugin API — exports controlled via .def file
+
+void __stdcall ListGetDetectString(char* DetectString, int maxlen)
+{
+    const char* ds = "EXT=\"IFC\" | EXT=\"IFCZIP\"";
+    lstrcpynA(DetectString, ds, maxlen);
+}
+
+void __stdcall ListSetDefaultParams(ListDefaultParamStruct* /*dps*/)
+{
+    // No configuration file needed for now
+}
+
+static void LoadThreadProc(HWND hwnd, std::wstring filePath, PluginState* s, uint32_t gen)
+{
+    LoadIfcGeometry(filePath.c_str(), s->model);
+
+    // Try to transition 0 (running) → 2 (done).
+    // If the state is already 1 (cancel), the window was destroyed and we own s.
+    int expected = 0;
+    if (s->loadState.compare_exchange_strong(expected, 2))
+    {
+        // Successfully transitioned to done — post message to UI thread
+        PostMessageW(hwnd, WM_IFC_LOAD_DONE, static_cast<WPARAM>(gen), 0);
+    }
+    else
+    {
+        // State was 1 (cancel) — window is gone, we own s
+        delete s;
+    }
+}
+
+HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int /*ShowFlags*/)
+{
+    EnsureClassRegistered();
+
+    auto* s = new (std::nothrow) PluginState();
+    if (!s)
+        return nullptr;
+
+    RECT rc;
+    GetClientRect(ParentWin, &rc);
+    s->width  = rc.right - rc.left;
+    s->height = rc.bottom - rc.top;
+    if (s->width < 1) s->width = 1;
+    if (s->height < 1) s->height = 1;
+
+    HWND hwnd = CreateWindowExW(
+        0, WND_CLASS, L"",
+        WS_CHILD | WS_VISIBLE,
+        0, 0, s->width, s->height,
+        ParentWin, nullptr, g_hInst, nullptr);
+
+    if (!hwnd)
+    {
+        delete s;
+        return nullptr;
+    }
+
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
+
+    // Start background loading — window shows "Loading..." immediately
+    s->loading = true;
+    s->loadState.store(0);
+    s->loadFailed = false;
+    uint32_t gen = ++s->loadGen;
+    std::wstring path(FileToLoad);
+    s->loadThread = std::thread(LoadThreadProc, hwnd, std::move(path), s, gen);
+
+    return hwnd;
+}
+
+HWND __stdcall ListLoad(HWND ParentWin, char* FileToLoad, int ShowFlags)
+{
+    if (!FileToLoad)
+        return nullptr;
+    int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);
+    std::vector<WCHAR> wpath(len);
+    MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, wpath.data(), len);
+    return ListLoadW(ParentWin, wpath.data(), ShowFlags);
+}
+
+int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, int /*ShowFlags*/)
+{
+    (void)ParentWin;
+    auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(PluginWin, GWLP_USERDATA));
+    if (!s)
+        return LISTPLUGIN_ERROR;
+
+    // Bump generation so any in-flight WM_IFC_LOAD_DONE from old load is ignored
+    ++s->loadGen;
+
+    // Cancel any in-progress background load.
+    // CAS 0→2 forces the thread to see "already done" and skip PostMessage/delete.
+    // (State 1 means "thread owns cleanup" — only used in WM_NCDESTROY detach.)
+    int expected = 0;
+    s->loadState.compare_exchange_strong(expected, 2);
+    if (s->loadThread.joinable())
+        s->loadThread.join();
+
+    // Delete old GL textures before loading new file
+    if (s->hGLRC)
+    {
+        wglMakeCurrent(s->hDC, s->hGLRC);
+        s->model.deleteTextures();
+    }
+
+    // Start background loading for the new file
+    s->loading = true;
+    s->loadState.store(0);
+    s->loadFailed = false;
+    s->model.clear();
+    uint32_t gen = ++s->loadGen;
+    std::wstring path(FileToLoad);
+    s->loadThread = std::thread(LoadThreadProc, PluginWin, std::move(path), s, gen);
+
+    InvalidateRect(PluginWin, nullptr, FALSE);
+    return LISTPLUGIN_OK;
+}
+
+int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileToLoad, int ShowFlags)
+{
+    if (!FileToLoad)
+        return LISTPLUGIN_ERROR;
+    int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);
+    std::vector<WCHAR> wpath(len);
+    MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, wpath.data(), len);
+    return ListLoadNextW(ParentWin, PluginWin, wpath.data(), ShowFlags);
+}
+
+void __stdcall ListCloseWindow(HWND ListWin)
+{
+    DestroyWindow(ListWin);
+}
+
+int __stdcall ListSendCommand(HWND ListWin, int Command, int Parameter)
+{
+    (void)ListWin;
+    (void)Command;
+    (void)Parameter;
+    return LISTPLUGIN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Preview bitmap (thumbnail) support                                */
+/* ------------------------------------------------------------------ */
+
+HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height,
+                                        char* /*contentbuf*/, int /*contentbuflen*/)
+{
+    if (!FileToLoad || width <= 0 || height <= 0)
+        return nullptr;
+
+    // Clamp to reasonable max to avoid excessive memory allocation
+    if (width > 4096) width = 4096;
+    if (height > 4096) height = 4096;
+
+    auto result = std::make_shared<PreviewLoadResult>();
+    if (!result->hEvent)
+        return nullptr;
+
+    // Load geometry in a detached thread; wait up to 3 s.
+    // The shared_ptr guarantees the event and model stay alive even if we time out.
+    std::thread([result, filePath = std::wstring(FileToLoad)]() {
+        try { result->success = LoadIfcGeometry(filePath.c_str(), result->model); }
+        catch (...) {}
+        SetEvent(result->hEvent);
+    }).detach();
+
+    if (WaitForSingleObject(result->hEvent, 3000) != WAIT_OBJECT_0)
+        return nullptr;
+
+    if (!result->success || result->model.meshes.empty())
+        return nullptr;
+
+    IFCModel& model = result->model;
+
+    // Create a hidden helper window for the offscreen GL context.
+    // Use the built-in "STATIC" class to avoid interference with the plugin WndProc.
+    HWND hwnd = CreateWindowExW(
+        0, L"STATIC", L"",
+        WS_POPUP,
+        0, 0, width, height,
+        nullptr, nullptr, g_hInst, nullptr);
+    if (!hwnd)
+        return nullptr;
+
+    HDC hDC = GetDC(hwnd);
+    if (!hDC)
+    {
+        DestroyWindow(hwnd);
+        return nullptr;
+    }
+
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize      = sizeof(pfd);
+    pfd.nVersion   = 1;
+    pfd.dwFlags    = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cDepthBits = 24;
+    pfd.cStencilBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+
+    int fmt = ChoosePixelFormat(hDC, &pfd);
+    if (!fmt || !SetPixelFormat(hDC, fmt, &pfd))
+    {
+        ReleaseDC(hwnd, hDC);
+        DestroyWindow(hwnd);
+        return nullptr;
+    }
+
+    HGLRC hGLRC = wglCreateContext(hDC);
+    if (!hGLRC)
+    {
+        ReleaseDC(hwnd, hDC);
+        DestroyWindow(hwnd);
+        return nullptr;
+    }
+
+    wglMakeCurrent(hDC, hGLRC);
+
+    // Render the scene with default camera
+    glViewport(0, 0, width, height);
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    double aspect = static_cast<double>(width) / height;
+    double dist = model.radius * 3.0;
+    double nearP = dist * 0.01;
+    double farP  = dist * 100.0;
+    gluPerspective(45.0, aspect, nearP, farP);
+    glMatrixMode(GL_MODELVIEW);
+
+    glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    glEnable(GL_COLOR_MATERIAL);
+    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glEnable(GL_NORMALIZE);
+
+    GLfloat lightAmb[] = {0.15f, 0.15f, 0.15f, 1.0f};
+    GLfloat lightDif[] = {0.85f, 0.85f, 0.85f, 1.0f};
+    glLightfv(GL_LIGHT0, GL_AMBIENT, lightAmb);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, lightDif);
+
+    glLoadIdentity();
+    GLfloat lightPos[] = {1.0f, 2.0f, 3.0f, 0.0f};
+    glLightfv(GL_LIGHT0, GL_POSITION, lightPos);
+
+    glTranslated(0.0, 0.0, -dist);
+    glRotatef(30.0f, 1.0f, 0.0f, 0.0f);
+    glRotatef(-45.0f, 0.0f, 1.0f, 0.0f);
+    glTranslated(-model.center.x, -model.center.y, -model.center.z);
+
+    // Upload textures
+    for (auto& mesh : model.meshes)
+    {
+        if (!mesh.pendingPixels.empty() && mesh.glTexID == 0)
+        {
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                         mesh.pendingTexW, mesh.pendingTexH, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, mesh.pendingPixels.data());
+            mesh.glTexID = tex;
+            mesh.pendingPixels.clear();
+            mesh.pendingPixels.shrink_to_fit();
+        }
+    }
+
+    // Draw meshes
+    for (const auto& mesh : model.meshes)
+    {
+        if (mesh.indices.empty())
+            continue;
+
+        bool hasTexture = (mesh.glTexID != 0 && !mesh.texCoords.empty());
+
+        if (hasTexture)
+        {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, mesh.glTexID);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        }
+
+        glColor4fv(mesh.color);
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+        glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
+
+        if (hasTexture)
+        {
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, 0, mesh.texCoords.data());
+        }
+
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()),
+                       GL_UNSIGNED_INT, mesh.indices.data());
+
+        if (hasTexture)
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+
+        if (hasTexture)
+        {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+
+    glFinish();
+
+    // Read back pixels (GL returns bottom-up rows in RGBA order)
+    std::vector<uint8_t> pixels(width * height * 4);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+
+    // Clean up GL resources
+    model.deleteTextures();
+    wglMakeCurrent(nullptr, nullptr);
+    wglDeleteContext(hGLRC);
+    ReleaseDC(hwnd, hDC);
+    DestroyWindow(hwnd);
+
+    // Create a DIB section (32-bit BGR, top-down)
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = width;
+    bmi.bmiHeader.biHeight      = height; // positive = bottom-up (matches GL row order)
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 24;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* dibBits = nullptr;
+    HBITMAP hBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    if (!hBmp || !dibBits)
+        return nullptr;
+
+    // Convert RGBA (GL) → BGR (DIB), row by row
+    int rowBytes = ((width * 3 + 3) & ~3); // DIB rows are DWORD-aligned
+    uint8_t* dst = static_cast<uint8_t*>(dibBits);
+    for (int y = 0; y < height; y++)
+    {
+        const uint8_t* src = pixels.data() + y * width * 4;
+        for (int x = 0; x < width; x++)
+        {
+            dst[y * rowBytes + x * 3 + 0] = src[x * 4 + 2]; // B
+            dst[y * rowBytes + x * 3 + 1] = src[x * 4 + 1]; // G
+            dst[y * rowBytes + x * 3 + 2] = src[x * 4 + 0]; // R
+        }
+    }
+
+    return hBmp;
+}
+
+HBITMAP __stdcall ListGetPreviewBitmap(char* FileToLoad, int width, int height,
+                                       char* contentbuf, int contentbuflen)
+{
+    if (!FileToLoad)
+        return nullptr;
+    int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);
+    std::vector<WCHAR> wpath(len);
+    MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, wpath.data(), len);
+    return ListGetPreviewBitmapW(wpath.data(), width, height, contentbuf, contentbuflen);
+}
