@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.0.0.1 for Total Commander
+IFC Viewer plugin 1.0.1.0 for Total Commander
 ===============================================
 
  * License:
@@ -45,6 +45,16 @@ Features:
  * ChangeLog:
 -------------
 
+ o Version 1.0.1.0 (18.05.2026)
+   - fixed crashes
+   - fixed texture handling
+   - added dark mode support
+   - added per-face color support (IfcIndexedColourMap)
+   - added fallback geometry loading via IfcRepresentationMap
+   - added polyline/curve rendering (alignment geometry)
+   - added IfcSegmentedReferenceCurve support
+   - changed preview bitmap to 32-bit BGRA with transparency
+   - increased timeout for ListGetPreviewBitmapW to 30 s
  o Version 1.0.0.1 (13.05.2026)
    - first public version
    - built with web-ifc 0.0.77, minizip-ng 4.2.1, zlib-ng 2.3.3,

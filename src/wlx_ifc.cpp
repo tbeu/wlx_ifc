@@ -52,6 +52,7 @@ extern HINSTANCE g_hInst;
 static const wchar_t* WND_CLASS = L"WlxIfcGLWndClass";
 static bool g_classRegistered = false;
 static const UINT WM_IFC_LOAD_DONE = WM_APP + 1;
+static std::thread g_previewThread; // serialises preview loads — see ListGetPreviewBitmapW
 
 /* ------------------------------------------------------------------ */
 /*  IFC model data                                                    */
@@ -61,9 +62,11 @@ struct IFCModelMesh
 {
     std::vector<float> vertices; // interleaved: x,y,z, nx,ny,nz per vertex
     std::vector<float> texCoords; // interleaved: u,v per vertex (empty if no texture)
+    std::vector<float> vertexColors; // per-vertex RGBA (4 floats per vertex, empty if uniform)
     std::vector<uint32_t> indices;
     float color[4];
     uint32_t geomExpressID = 0;        // source geometry expressID for texture matching
+    bool isPolyline = false;           // true for curve/polyline geometry (render as GL_LINE_STRIP)
     GLuint glTexID = 0;                // OpenGL texture name (0 = no texture)
     // Decoded RGBA pixels awaiting GL upload (decoded during loading with COM active)
     std::vector<uint8_t> pendingPixels;
@@ -106,6 +109,37 @@ struct IFCModel
         radius = glm::length(ext) * 0.5;
         if (radius < 1e-6)
             radius = 1.0;
+
+        // For models with tiny objects spread over a large area (e.g. signals
+        // along a 1 km alignment), clamp the radius so objects remain visible.
+        // Compute the average solid mesh bounding-sphere radius and ensure the
+        // model radius is at most 20× that (≈ 5% of viewport per mesh).
+        if (meshes.size() >= 2)
+        {
+            double sumMeshRadius = 0.0;
+            size_t solidCount = 0;
+            for (auto& m : meshes)
+            {
+                if (m.isPolyline)
+                    continue;
+                glm::dvec3 mMin(1e30), mMax(-1e30);
+                size_t vc = m.vertices.size() / 6;
+                for (size_t v = 0; v < vc; v++)
+                {
+                    glm::dvec3 p(m.vertices[v * 6], m.vertices[v * 6 + 1], m.vertices[v * 6 + 2]);
+                    mMin = glm::min(mMin, p);
+                    mMax = glm::max(mMax, p);
+                }
+                sumMeshRadius += glm::length(mMax - mMin) * 0.5;
+                solidCount++;
+            }
+            if (solidCount > 0)
+            {
+                double avgMeshRadius = sumMeshRadius / solidCount;
+                if (avgMeshRadius > 1e-6 && radius > avgMeshRadius * 20.0)
+                    radius = avgMeshRadius * 20.0;
+            }
+        }
     }
 };
 
@@ -484,6 +518,240 @@ static std::vector<TexMapInfo> ParseTextureMaps(
 }
 
 /* ------------------------------------------------------------------ */
+/*  Geometry collection helpers                                       */
+/* ------------------------------------------------------------------ */
+
+// Convert a single placed geometry from web-ifc into an IFCModelMesh and
+// append it to model.meshes, expanding the bounding box.
+static void CollectPlacedGeometry(
+    webifc::geometry::IfcGeometryProcessor& geomProc,
+    const webifc::geometry::IfcPlacedGeometry& placed,
+    IFCModel& model)
+{
+    webifc::geometry::IfcGeometry* geom = nullptr;
+    try { geom = &geomProc.GetGeometry(placed.geometryExpressID); }
+    catch (...) { return; }
+
+    if (geom->vertexData.empty())
+        return;
+    if (!geom->isPolygon && geom->indexData.empty())
+        return;
+
+    IFCModelMesh mesh;
+    mesh.color[0] = static_cast<float>(placed.color.r);
+    mesh.color[1] = static_cast<float>(placed.color.g);
+    mesh.color[2] = static_cast<float>(placed.color.b);
+    mesh.color[3] = static_cast<float>(placed.color.a);
+    mesh.isPolyline = geom->isPolygon;
+
+    const glm::dmat4& xform = placed.transformation;
+    const glm::dmat3 normalMat = glm::transpose(glm::inverse(glm::dmat3(xform)));
+    size_t vertCount = geom->vertexData.size() / 6;
+
+    mesh.vertices.resize(vertCount * 6);
+    for (size_t v = 0; v < vertCount; v++)
+    {
+        glm::dvec4 pos(geom->vertexData[v * 6 + 0],
+                       geom->vertexData[v * 6 + 1],
+                       geom->vertexData[v * 6 + 2], 1.0);
+        glm::dvec3 nor(geom->vertexData[v * 6 + 3],
+                       geom->vertexData[v * 6 + 4],
+                       geom->vertexData[v * 6 + 5]);
+
+        glm::dvec4 tpos = xform * pos;
+        glm::dvec3 tnor = glm::normalize(normalMat * nor);
+
+        mesh.vertices[v * 6 + 0] = static_cast<float>(tpos.x);
+        mesh.vertices[v * 6 + 1] = static_cast<float>(tpos.y);
+        mesh.vertices[v * 6 + 2] = static_cast<float>(tpos.z);
+        mesh.vertices[v * 6 + 3] = static_cast<float>(tnor.x);
+        mesh.vertices[v * 6 + 4] = static_cast<float>(tnor.y);
+        mesh.vertices[v * 6 + 5] = static_cast<float>(tnor.z);
+
+        model.bboxMin = glm::min(model.bboxMin, glm::dvec3(tpos));
+        model.bboxMax = glm::max(model.bboxMax, glm::dvec3(tpos));
+    }
+
+    mesh.indices = geom->indexData;
+    mesh.geomExpressID = placed.geometryExpressID;
+    model.meshes.push_back(std::move(mesh));
+}
+
+// Try GetFlatMesh on expressID and collect all resulting meshes into model.
+static void CollectFlatMesh(
+    webifc::geometry::IfcGeometryProcessor& geomProc,
+    uint32_t expressID,
+    IFCModel& model)
+{
+    webifc::geometry::IfcFlatMesh flatMesh;
+    try { flatMesh = geomProc.GetFlatMesh(expressID); }
+    catch (...) { return; }
+
+    for (auto& placed : flatMesh.geometries)
+        CollectPlacedGeometry(geomProc, placed, model);
+}
+
+// Assign texture map UV data and pending pixel data to matching meshes.
+static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& model)
+{
+    for (auto& tm : texMaps)
+    {
+        for (auto& mesh : model.meshes)
+        {
+            if (mesh.geomExpressID != tm.faceSetID)
+                continue;
+
+            size_t triCount = mesh.indices.size() / 3;
+            size_t uvTriCount = tm.uvIndices.size() / 3;
+            size_t vertCount = mesh.vertices.size() / 6;
+
+            if (uvTriCount != triCount)
+                continue;
+
+            mesh.texCoords.resize(vertCount * 2, 0.0f);
+            size_t uvListSize = tm.uvList.size() / 2;
+
+            for (size_t tri = 0; tri < triCount; tri++)
+            {
+                for (int k = 0; k < 3; k++)
+                {
+                    uint32_t vertIdx = mesh.indices[tri * 3 + k];
+                    uint32_t uvIdx = tm.uvIndices[tri * 3 + k] - 1;
+
+                    if (uvIdx < uvListSize && vertIdx < vertCount)
+                    {
+                        mesh.texCoords[vertIdx * 2 + 0] = tm.uvList[uvIdx * 2 + 0];
+                        mesh.texCoords[vertIdx * 2 + 1] = tm.uvList[uvIdx * 2 + 1];
+                    }
+                }
+            }
+
+            if (!tm.rgbaPixels.empty() && tm.pixelW > 0 && tm.pixelH > 0)
+            {
+                mesh.pendingPixels = tm.rgbaPixels;
+                mesh.pendingTexW = tm.pixelW;
+                mesh.pendingTexH = tm.pixelH;
+            }
+            else if (!tm.imageData.empty())
+            {
+                UINT tw = 0, th = 0;
+                std::vector<uint8_t> pixels;
+                if (DecodeImageToRGBA(tm.imageData.data(), tm.imageData.size(),
+                                     pixels, tw, th))
+                {
+                    mesh.pendingPixels = std::move(pixels);
+                    mesh.pendingTexW = tw;
+                    mesh.pendingTexH = th;
+                }
+            }
+        }
+    }
+}
+
+// Parse IFCINDEXEDCOLOURMAP entities and assign per-vertex colours to meshes.
+static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
+{
+    auto colourMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCINDEXEDCOLOURMAP);
+    for (auto cmID : colourMapIDs)
+    {
+        loader.MoveToArgumentOffset(cmID, 0);
+        uint32_t faceSetID = loader.GetRefArgument();
+
+        loader.MoveToArgumentOffset(cmID, 1);
+        float opacity = 1.0f;
+        if (loader.GetTokenType() == webifc::parsing::IfcTokenType::REAL)
+        {
+            loader.StepBack();
+            opacity = static_cast<float>(loader.GetDoubleArgument());
+        }
+
+        loader.MoveToArgumentOffset(cmID, 2);
+        uint32_t colourListID = loader.GetRefArgument();
+
+        loader.MoveToArgumentOffset(cmID, 3);
+        std::vector<uint32_t> colourIndex;
+        {
+            auto tt = loader.GetTokenType();
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+            {
+                while (true)
+                {
+                    tt = loader.GetTokenType();
+                    if (tt == webifc::parsing::IfcTokenType::SET_END)
+                        break;
+                    loader.StepBack();
+                    colourIndex.push_back(static_cast<uint32_t>(loader.GetIntArgument()));
+                }
+            }
+        }
+
+        std::vector<float> rgbList;
+        loader.MoveToArgumentOffset(colourListID, 0);
+        {
+            auto tt = loader.GetTokenType();
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+            {
+                while (true)
+                {
+                    tt = loader.GetTokenType();
+                    if (tt == webifc::parsing::IfcTokenType::SET_END)
+                        break;
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
+                    {
+                        for (int k = 0; k < 3; k++)
+                        {
+                            loader.GetTokenType();
+                            loader.StepBack();
+                            rgbList.push_back(static_cast<float>(loader.GetDoubleArgument()));
+                        }
+                        loader.GetTokenType();
+                    }
+                }
+            }
+        }
+
+        if (colourIndex.empty() || rgbList.empty())
+            continue;
+
+        size_t numColours = rgbList.size() / 3;
+
+        for (auto& mesh : model.meshes)
+        {
+            if (mesh.geomExpressID != faceSetID)
+                continue;
+
+            size_t triCount = mesh.indices.size() / 3;
+            size_t vertCount = mesh.vertices.size() / 6;
+            if (colourIndex.size() != triCount)
+                continue;
+
+            mesh.vertexColors.resize(vertCount * 4);
+            for (size_t tri = 0; tri < triCount; tri++)
+            {
+                uint32_t cIdx = colourIndex[tri] - 1;
+                if (cIdx >= numColours)
+                    cIdx = 0;
+                float r = rgbList[cIdx * 3 + 0];
+                float g = rgbList[cIdx * 3 + 1];
+                float b = rgbList[cIdx * 3 + 2];
+
+                for (int k = 0; k < 3; k++)
+                {
+                    uint32_t vi = mesh.indices[tri * 3 + k];
+                    if (vi < vertCount)
+                    {
+                        mesh.vertexColors[vi * 4 + 0] = r;
+                        mesh.vertexColors[vi * 4 + 1] = g;
+                        mesh.vertexColors[vi * 4 + 2] = b;
+                        mesh.vertexColors[vi * 4 + 3] = opacity;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /*  IFC loading                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -607,6 +875,8 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
     webifc::parsing::IfcLoader loader(TAPE_SIZE, MEMORY_LIMIT, LINEWRITER_BUF, schemaManager);
 
     loader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
+        if (sourceOffset >= content.size())
+            return 0;
         uint32_t length = static_cast<uint32_t>(
             (std::min)(content.size() - sourceOffset, destSize));
         memcpy(dest, &content[sourceOffset], length);
@@ -625,87 +895,34 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
         /*TOLERANCE_SCALAR_EQUALITY=*/1.0E-04,
         /*PLANE_REFIT_ITERATIONS=*/10,
         /*BOOLEAN_UNION_THRESHOLD=*/150);
+    geometryLoader.SetExportPolylines(true);
 
     // Iterate all IFC element types and collect geometry
     try
     {
-    for (auto type : schemaManager.GetIfcElementList())
-    {
-        auto elements = loader.GetExpressIDsWithType(type);
-
-        for (auto expressID : elements)
+        for (auto type : schemaManager.GetIfcElementList())
         {
-            webifc::geometry::IfcFlatMesh flatMesh;
-            try
-            {
-                flatMesh = geometryLoader.GetFlatMesh(expressID);
-            }
-            catch (...)
-            {
-                continue;
-            }
-
-            for (auto& placed : flatMesh.geometries)
-            {
-                webifc::geometry::IfcGeometry* geom = nullptr;
-                try
-                {
-                    geom = &geometryLoader.GetGeometry(placed.geometryExpressID);
-                }
-                catch (...)
-                {
-                    continue;
-                }
-
-                if (geom->vertexData.empty() || geom->indexData.empty())
-                    continue;
-
-                IFCModelMesh mesh;
-                mesh.color[0] = static_cast<float>(placed.color.r);
-                mesh.color[1] = static_cast<float>(placed.color.g);
-                mesh.color[2] = static_cast<float>(placed.color.b);
-                mesh.color[3] = static_cast<float>(placed.color.a);
-
-                // Transform vertices by placed.transformation and collect
-                const glm::dmat4& xform = placed.transformation;
-                const glm::dmat3 normalMat = glm::transpose(glm::inverse(glm::dmat3(xform)));
-                size_t vertCount = geom->vertexData.size() / 6;
-
-                mesh.vertices.resize(vertCount * 6);
-                for (size_t v = 0; v < vertCount; v++)
-                {
-                    glm::dvec4 pos(geom->vertexData[v * 6 + 0],
-                                   geom->vertexData[v * 6 + 1],
-                                   geom->vertexData[v * 6 + 2], 1.0);
-                    glm::dvec3 nor(geom->vertexData[v * 6 + 3],
-                                   geom->vertexData[v * 6 + 4],
-                                   geom->vertexData[v * 6 + 5]);
-
-                    glm::dvec4 tpos = xform * pos;
-                    glm::dvec3 tnor = glm::normalize(normalMat * nor);
-
-                    mesh.vertices[v * 6 + 0] = static_cast<float>(tpos.x);
-                    mesh.vertices[v * 6 + 1] = static_cast<float>(tpos.y);
-                    mesh.vertices[v * 6 + 2] = static_cast<float>(tpos.z);
-                    mesh.vertices[v * 6 + 3] = static_cast<float>(tnor.x);
-                    mesh.vertices[v * 6 + 4] = static_cast<float>(tnor.y);
-                    mesh.vertices[v * 6 + 5] = static_cast<float>(tnor.z);
-
-                    // Expand bounding box
-                    model.bboxMin = glm::min(model.bboxMin, glm::dvec3(tpos));
-                    model.bboxMax = glm::max(model.bboxMax, glm::dvec3(tpos));
-                }
-
-                mesh.indices = geom->indexData;
-                mesh.geomExpressID = placed.geometryExpressID;
-                model.meshes.push_back(std::move(mesh));
-            }
+            auto elements = loader.GetExpressIDsWithType(type);
+            for (auto expressID : elements)
+                CollectFlatMesh(geometryLoader, expressID, model);
         }
-    }
     } // end try
     catch (const std::bad_alloc&)
     {
         // Out of memory — keep whatever meshes we managed to load
+    }
+
+    // Fallback: if no geometry was found via element instances, try type products
+    // (e.g. IFCBOILERTYPE with IFCREPRESENTATIONMAP but no placed instance).
+    if (model.meshes.empty())
+    {
+        try
+        {
+            auto repMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCREPRESENTATIONMAP);
+            for (auto repMapID : repMapIDs)
+                CollectFlatMesh(geometryLoader, repMapID, model);
+        } // end try
+        catch (const std::bad_alloc&) {}
     }
 
     // --- Parse texture maps and assign UV data to meshes ---
@@ -718,64 +935,10 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const ZipResourceMap* pZipRes = zipResources.empty() ? nullptr : &zipResources;
     auto texMaps = ParseTextureMaps(loader, ifcDir, content, pZipRes);
+    ApplyTextureMaps(texMaps, model);
 
-    for (auto& tm : texMaps)
-    {
-        // Find the mesh(es) whose geometry expressID matches the texture map's faceSetID
-        for (auto& mesh : model.meshes)
-        {
-            if (mesh.geomExpressID != tm.faceSetID)
-                continue;
-
-            // web-ifc's IFCTRIANGULATEDFACESET processing calls AddFace() per triangle,
-            // producing 3 new vertices per triangle (flat indices 0,1,2,3,4,5,...).
-            // The UV index triples in tm.uvIndices correspond 1:1 with the face triangles.
-            size_t triCount = mesh.indices.size() / 3;
-            size_t uvTriCount = tm.uvIndices.size() / 3;
-            size_t vertCount = mesh.vertices.size() / 6;
-
-            if (uvTriCount != triCount)
-                continue; // mismatch — skip
-
-            mesh.texCoords.resize(vertCount * 2, 0.0f);
-            size_t uvListSize = tm.uvList.size() / 2;
-
-            for (size_t tri = 0; tri < triCount; tri++)
-            {
-                for (int k = 0; k < 3; k++)
-                {
-                    uint32_t vertIdx = mesh.indices[tri * 3 + k];
-                    uint32_t uvIdx = tm.uvIndices[tri * 3 + k] - 1; // 1-based → 0-based
-
-                    if (uvIdx < uvListSize && vertIdx < vertCount)
-                    {
-                        mesh.texCoords[vertIdx * 2 + 0] = tm.uvList[uvIdx * 2 + 0];
-                        mesh.texCoords[vertIdx * 2 + 1] = tm.uvList[uvIdx * 2 + 1];
-                    }
-                }
-            }
-
-            // Use pre-decoded RGBA pixels (IFCPIXELTEXTURE) or decode via WIC
-            if (!tm.rgbaPixels.empty() && tm.pixelW > 0 && tm.pixelH > 0)
-            {
-                mesh.pendingPixels = tm.rgbaPixels;
-                mesh.pendingTexW = tm.pixelW;
-                mesh.pendingTexH = tm.pixelH;
-            }
-            else if (!tm.imageData.empty())
-            {
-                UINT tw = 0, th = 0;
-                std::vector<uint8_t> pixels;
-                if (DecodeImageToRGBA(tm.imageData.data(), tm.imageData.size(),
-                                     pixels, tw, th))
-                {
-                    mesh.pendingPixels = std::move(pixels);
-                    mesh.pendingTexW = tw;
-                    mesh.pendingTexH = th;
-                }
-            }
-        }
-    }
+    // --- Parse indexed colour maps (per-face colours) ---
+    ApplyColourMaps(loader, model);
 
     CoUninitialize();
 
@@ -798,6 +961,9 @@ struct PluginState
     // OpenGL context
     HGLRC hGLRC = nullptr;
     HDC   hDC   = nullptr;
+
+    // Appearance
+    bool darkMode = true;
 
     // Camera
     float rotX = 30.0f, rotY = -45.0f;
@@ -847,7 +1013,8 @@ static void RenderScene(PluginState* s)
     glViewport(0, 0, s->width, s->height);
     SetupProjection(s);
 
-    glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
+    float bg = s->darkMode ? 0.2f : 0.85f;
+    glClearColor(bg, bg, bg, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glEnable(GL_DEPTH_TEST);
@@ -900,6 +1067,22 @@ static void RenderScene(PluginState* s)
     // Draw meshes
     for (const auto& mesh : s->model.meshes)
     {
+        if (mesh.vertices.empty())
+            continue;
+
+        if (mesh.isPolyline)
+        {
+            // Render polyline/curve geometry as GL_LINE_STRIP
+            glDisable(GL_LIGHTING);
+            glColor4fv(mesh.color);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+            glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(mesh.vertices.size() / 6));
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glEnable(GL_LIGHTING);
+            continue;
+        }
+
         if (mesh.indices.empty())
             continue;
 
@@ -913,12 +1096,20 @@ static void RenderScene(PluginState* s)
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
 
-        glColor4fv(mesh.color);
+        bool hasVertColors = !mesh.vertexColors.empty();
+
+        if (hasVertColors)
+            glEnableClientState(GL_COLOR_ARRAY);
+        else
+            glColor4fv(mesh.color);
 
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_NORMAL_ARRAY);
         glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
         glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
+
+        if (hasVertColors)
+            glColorPointer(4, GL_FLOAT, 0, mesh.vertexColors.data());
 
         if (hasTexture)
         {
@@ -931,6 +1122,8 @@ static void RenderScene(PluginState* s)
 
         if (hasTexture)
             glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        if (hasVertColors)
+            glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_NORMAL_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
 
@@ -1051,9 +1244,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc;
             GetClientRect(hwnd, &rc);
-            FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+            if (s->darkMode)
+            {
+                FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+                SetTextColor(hdc, RGB(200, 200, 200));
+            }
+            else
+            {
+                FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH)));
+                SetTextColor(hdc, RGB(60, 60, 60));
+            }
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, RGB(200, 200, 200));
             DrawTextW(hdc, L"Loading...", -1, &rc,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             EndPaint(hwnd, &ps);
@@ -1200,7 +1401,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int expected = 0;
             if (s->loading && s->loadState.compare_exchange_strong(expected, 1))
             {
-                // Thread is still running — detach; thread will delete s
+                // Thread is still running — detach; thread will delete s.
+                // Clean up GL resources now — the thread doesn't own them and
+                // the window is about to be destroyed.
+                s->model.deleteTextures();
+                DestroyGLContext(hwnd, s);
                 if (s->loadThread.joinable())
                     s->loadThread.detach();
             }
@@ -1245,6 +1450,14 @@ static void EnsureClassRegistered()
 /*  WLX plugin API                                                    */
 /* ------------------------------------------------------------------ */
 
+// Called from DllMain(DLL_PROCESS_DETACH) to safely release the static
+// preview thread so its destructor does not call std::terminate.
+void CleanupPreviewThread()
+{
+    if (g_previewThread.joinable())
+        g_previewThread.detach();
+}
+
 // WLX plugin API — exports controlled via .def file
 
 void __stdcall ListGetDetectString(char* DetectString, int maxlen)
@@ -1260,30 +1473,41 @@ void __stdcall ListSetDefaultParams(ListDefaultParamStruct* /*dps*/)
 
 static void LoadThreadProc(HWND hwnd, std::wstring filePath, PluginState* s, uint32_t gen)
 {
-    LoadIfcGeometry(filePath.c_str(), s->model);
+    try
+    {
+        LoadIfcGeometry(filePath.c_str(), s->model);
+    }
+    catch (...)
+    {
+        // Swallow all exceptions so the thread never calls std::terminate
+    }
 
     // Try to transition 0 (running) → 2 (done).
     // If the state is already 1 (cancel), the window was destroyed and we own s.
+    // If the state is already 2 (ListLoadNextW pre-empted us), do nothing — caller owns s.
     int expected = 0;
     if (s->loadState.compare_exchange_strong(expected, 2))
     {
         // Successfully transitioned to done — post message to UI thread
         PostMessageW(hwnd, WM_IFC_LOAD_DONE, static_cast<WPARAM>(gen), 0);
     }
-    else
+    else if (expected == 1)
     {
         // State was 1 (cancel) — window is gone, we own s
         delete s;
     }
+    // else: state was 2 (ListLoadNextW pre-empted us) — do nothing, caller owns s
 }
 
-HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int /*ShowFlags*/)
+HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
 {
     EnsureClassRegistered();
 
     auto* s = new (std::nothrow) PluginState();
     if (!s)
         return nullptr;
+
+    s->darkMode = (ShowFlags & lcp_darkmode) != 0;
 
     RECT rc;
     GetClientRect(ParentWin, &rc);
@@ -1327,12 +1551,14 @@ HWND __stdcall ListLoad(HWND ParentWin, char* FileToLoad, int ShowFlags)
     return ListLoadW(ParentWin, wpath.data(), ShowFlags);
 }
 
-int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, int /*ShowFlags*/)
+int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, int ShowFlags)
 {
     (void)ParentWin;
     auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(PluginWin, GWLP_USERDATA));
     if (!s)
         return LISTPLUGIN_ERROR;
+
+    s->darkMode = (ShowFlags & lcp_darkmode) != 0;
 
     // Bump generation so any in-flight WM_IFC_LOAD_DONE from old load is ignored
     ++s->loadGen;
@@ -1406,16 +1632,24 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     if (!result->hEvent)
         return nullptr;
 
-    // Load geometry in a detached thread; wait up to 3 s.
+    // Join any previous timed-out preview thread before starting a new one.
+    // Each LoadIfcGeometry call allocates ~64 MB+; letting detached threads
+    // pile up across many files causes resource exhaustion and crashes.
+    if (g_previewThread.joinable())
+        g_previewThread.join();
+
+    // Load geometry in a background thread; wait up to 3 s.
     // The shared_ptr guarantees the event and model stay alive even if we time out.
-    std::thread([result, filePath = std::wstring(FileToLoad)]() {
+    g_previewThread = std::thread([result, filePath = std::wstring(FileToLoad)]() {
         try { result->success = LoadIfcGeometry(filePath.c_str(), result->model); }
         catch (...) {}
         SetEvent(result->hEvent);
-    }).detach();
+    });
 
-    if (WaitForSingleObject(result->hEvent, 3000) != WAIT_OBJECT_0)
-        return nullptr;
+    if (WaitForSingleObject(result->hEvent, 30000) != WAIT_OBJECT_0)
+        return nullptr; // thread keeps running; will be joined on next call
+
+    g_previewThread.join();
 
     if (!result->success || result->model.meshes.empty())
         return nullptr;
@@ -1479,7 +1713,8 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     gluPerspective(45.0, aspect, nearP, farP);
     glMatrixMode(GL_MODELVIEW);
 
-    glClearColor(0.2f, 0.2f, 0.2f, 1.0f);
+    // Transparent background — TC composites 32-bit alpha bitmaps over its own background
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     glEnable(GL_DEPTH_TEST);
@@ -1527,6 +1762,21 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     // Draw meshes
     for (const auto& mesh : model.meshes)
     {
+        if (mesh.vertices.empty())
+            continue;
+
+        if (mesh.isPolyline)
+        {
+            glDisable(GL_LIGHTING);
+            glColor4fv(mesh.color);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+            glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(mesh.vertices.size() / 6));
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glEnable(GL_LIGHTING);
+            continue;
+        }
+
         if (mesh.indices.empty())
             continue;
 
@@ -1539,11 +1789,20 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
         }
 
-        glColor4fv(mesh.color);
+        bool hasVertColors = !mesh.vertexColors.empty();
+
+        if (hasVertColors)
+            glEnableClientState(GL_COLOR_ARRAY);
+        else
+            glColor4fv(mesh.color);
+
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_NORMAL_ARRAY);
         glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
         glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
+
+        if (hasVertColors)
+            glColorPointer(4, GL_FLOAT, 0, mesh.vertexColors.data());
 
         if (hasTexture)
         {
@@ -1556,6 +1815,8 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
 
         if (hasTexture)
             glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        if (hasVertColors)
+            glDisableClientState(GL_COLOR_ARRAY);
         glDisableClientState(GL_NORMAL_ARRAY);
         glDisableClientState(GL_VERTEX_ARRAY);
 
@@ -1579,13 +1840,14 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     ReleaseDC(hwnd, hDC);
     DestroyWindow(hwnd);
 
-    // Create a DIB section (32-bit BGR, top-down)
+    // Create a 32-bit BGRA DIB section for alpha-aware preview.
+    // TC uses AlphaBlend to composite if biBitCount==32 and any pixel has non-zero alpha.
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth       = width;
     bmi.bmiHeader.biHeight      = height; // positive = bottom-up (matches GL row order)
     bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 24;
+    bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
     void* dibBits = nullptr;
@@ -1593,17 +1855,22 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     if (!hBmp || !dibBits)
         return nullptr;
 
-    // Convert RGBA (GL) → BGR (DIB), row by row
-    int rowBytes = ((width * 3 + 3) & ~3); // DIB rows are DWORD-aligned
+    // Convert RGBA (GL) → premultiplied BGRA (DIB), row by row
     uint8_t* dst = static_cast<uint8_t*>(dibBits);
     for (int y = 0; y < height; y++)
     {
         const uint8_t* src = pixels.data() + y * width * 4;
         for (int x = 0; x < width; x++)
         {
-            dst[y * rowBytes + x * 3 + 0] = src[x * 4 + 2]; // B
-            dst[y * rowBytes + x * 3 + 1] = src[x * 4 + 1]; // G
-            dst[y * rowBytes + x * 3 + 2] = src[x * 4 + 0]; // R
+            uint8_t r = src[x * 4 + 0];
+            uint8_t g = src[x * 4 + 1];
+            uint8_t b = src[x * 4 + 2];
+            uint8_t a = src[x * 4 + 3];
+            // Premultiply alpha (required by AlphaBlend)
+            dst[(y * width + x) * 4 + 0] = static_cast<uint8_t>(b * a / 255);
+            dst[(y * width + x) * 4 + 1] = static_cast<uint8_t>(g * a / 255);
+            dst[(y * width + x) * 4 + 2] = static_cast<uint8_t>(r * a / 255);
+            dst[(y * width + x) * 4 + 3] = a;
         }
     }
 

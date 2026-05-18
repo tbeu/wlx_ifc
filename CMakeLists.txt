@@ -26,8 +26,8 @@ include(FetchContent)
 # Pull in engine_web-ifc which brings web-ifc-library
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
-    GIT_REPOSITORY https://github.com/ThatOpen/engine_web-ifc.git
-    GIT_TAG        0.77
+    GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
+    GIT_TAG        1bab06604da82535463fd0a472ec31f4be01f576
     SOURCE_SUBDIR  src/cpp
 )
 FetchContent_MakeAvailable(engine_web_ifc)
