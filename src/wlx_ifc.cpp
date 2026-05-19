@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
@@ -109,37 +110,6 @@ struct IFCModel
         radius = glm::length(ext) * 0.5;
         if (radius < 1e-6)
             radius = 1.0;
-
-        // For models with tiny objects spread over a large area (e.g. signals
-        // along a 1 km alignment), clamp the radius so objects remain visible.
-        // Compute the average solid mesh bounding-sphere radius and ensure the
-        // model radius is at most 20× that (≈ 5% of viewport per mesh).
-        if (meshes.size() >= 2)
-        {
-            double sumMeshRadius = 0.0;
-            size_t solidCount = 0;
-            for (auto& m : meshes)
-            {
-                if (m.isPolyline)
-                    continue;
-                glm::dvec3 mMin(1e30), mMax(-1e30);
-                size_t vc = m.vertices.size() / 6;
-                for (size_t v = 0; v < vc; v++)
-                {
-                    glm::dvec3 p(m.vertices[v * 6], m.vertices[v * 6 + 1], m.vertices[v * 6 + 2]);
-                    mMin = glm::min(mMin, p);
-                    mMax = glm::max(mMax, p);
-                }
-                sumMeshRadius += glm::length(mMax - mMin) * 0.5;
-                solidCount++;
-            }
-            if (solidCount > 0)
-            {
-                double avgMeshRadius = sumMeshRadius / solidCount;
-                if (avgMeshRadius > 1e-6 && radius > avgMeshRadius * 20.0)
-                    radius = avgMeshRadius * 20.0;
-            }
-        }
     }
 };
 
@@ -465,7 +435,9 @@ static std::vector<TexMapInfo> ParseTextureMaps(
                 {
                     // Normalize to forward slashes and lowercase for lookup
                     std::string key = url;
-                    for (auto& ch : key) { if (ch == '\\') ch = '/'; ch = static_cast<char>(tolower(static_cast<unsigned char>(ch))); }
+                    std::replace(key.begin(), key.end(), '\\', '/');
+                    std::transform(key.begin(), key.end(), key.begin(),
+                                   [](unsigned char c) { return static_cast<char>(tolower(c)); });
                     // Also try just the filename part
                     auto slash = key.rfind('/');
                     std::string nameOnly = (slash != std::string::npos) ? key.substr(slash + 1) : key;
@@ -521,11 +493,39 @@ static std::vector<TexMapInfo> ParseTextureMaps(
 /*  Geometry collection helpers                                       */
 /* ------------------------------------------------------------------ */
 
+// Default colors by IFC element type (used when no explicit style is defined)
+struct DefaultColor { float r, g, b, a; };
+
+static DefaultColor GetDefaultColorForType(uint32_t ifcType)
+{
+    // Palette taken verbatim from IfcOpenShell's DEFAULT_STYLES dict in
+    // src/ifcopenshell-python/ifcopenshell/geom/occ_utils.py
+    // (https://github.com/IfcOpenShell/IfcOpenShell, LGPL-3.0,
+    //  © Thomas Krijnen). Used as a fallback when the IFC file defines
+    // no IfcSurfaceStyle for a given element.
+    using namespace webifc::schema;
+    switch (ifcType)
+    {
+        case IFCSITE:             return {0.75f, 0.80f, 0.65f, 1.0f};
+        case IFCSLAB:             return {0.40f, 0.40f, 0.40f, 1.0f};
+        case IFCWALL:             return {0.90f, 0.90f, 0.90f, 1.0f};
+        case IFCWALLSTANDARDCASE: return {0.90f, 0.90f, 0.90f, 1.0f};
+        case IFCWINDOW:           return {0.75f, 0.80f, 0.75f, 0.3f};
+        case IFCDOOR:             return {0.55f, 0.30f, 0.15f, 1.0f};
+        case IFCBEAM:             return {0.75f, 0.70f, 0.70f, 1.0f};
+        case IFCRAILING:          return {0.65f, 0.60f, 0.60f, 1.0f};
+        case IFCMEMBER:           return {0.65f, 0.60f, 0.60f, 1.0f};
+        case IFCPLATE:            return {0.80f, 0.80f, 0.80f, 1.0f};
+        default:                  return {0.70f, 0.70f, 0.70f, 1.0f}; // "DEFAULT"
+    }
+}
+
 // Convert a single placed geometry from web-ifc into an IFCModelMesh and
 // append it to model.meshes, expanding the bounding box.
 static void CollectPlacedGeometry(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     const webifc::geometry::IfcPlacedGeometry& placed,
+    uint32_t ifcType,
     IFCModel& model)
 {
     webifc::geometry::IfcGeometry* geom = nullptr;
@@ -538,10 +538,36 @@ static void CollectPlacedGeometry(
         return;
 
     IFCModelMesh mesh;
-    mesh.color[0] = static_cast<float>(placed.color.r);
-    mesh.color[1] = static_cast<float>(placed.color.g);
-    mesh.color[2] = static_cast<float>(placed.color.b);
-    mesh.color[3] = static_cast<float>(placed.color.a);
+    // Detect if web-ifc returned a "default" color (no meaningful style):
+    //  - pure white (1,1,1,1) = no IfcSurfaceStyle at all
+    //  - generic grey (~0.8,0.8,0.8,1) = authoring tool's default material
+    auto isDefault = [&]() {
+        if (placed.color.r >= 0.99 && placed.color.g >= 0.99 &&
+            placed.color.b >= 0.99 && placed.color.a >= 0.99)
+            return true;
+        const double tol = 0.02;
+        if (std::abs(placed.color.r - 0.8) < tol &&
+            std::abs(placed.color.g - 0.8) < tol &&
+            std::abs(placed.color.b - 0.8) < tol &&
+            placed.color.a >= 0.99)
+            return true;
+        return false;
+    };
+    if (isDefault())
+    {
+        auto dc = GetDefaultColorForType(ifcType);
+        mesh.color[0] = dc.r;
+        mesh.color[1] = dc.g;
+        mesh.color[2] = dc.b;
+        mesh.color[3] = dc.a;
+    }
+    else
+    {
+        mesh.color[0] = static_cast<float>(placed.color.r);
+        mesh.color[1] = static_cast<float>(placed.color.g);
+        mesh.color[2] = static_cast<float>(placed.color.b);
+        mesh.color[3] = static_cast<float>(placed.color.a);
+    }
     mesh.isPolyline = geom->isPolygon;
 
     const glm::dmat4& xform = placed.transformation;
@@ -581,20 +607,21 @@ static void CollectPlacedGeometry(
 static void CollectFlatMesh(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     uint32_t expressID,
+    uint32_t ifcType,
     IFCModel& model)
 {
     webifc::geometry::IfcFlatMesh flatMesh;
     try { flatMesh = geomProc.GetFlatMesh(expressID); }
     catch (...) { return; }
 
-    for (auto& placed : flatMesh.geometries)
-        CollectPlacedGeometry(geomProc, placed, model);
+    for (const auto& placed : flatMesh.geometries)
+        CollectPlacedGeometry(geomProc, placed, ifcType, model);
 }
 
 // Assign texture map UV data and pending pixel data to matching meshes.
 static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& model)
 {
-    for (auto& tm : texMaps)
+    for (const auto& tm : texMaps)
     {
         for (auto& mesh : model.meshes)
         {
@@ -792,8 +819,8 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
                         auto dot = name.rfind('.');
                         if (dot != std::string::npos)
                             entryExt = name.substr(dot + 1);
-                        for (auto& ch : entryExt)
-                            ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                        std::transform(entryExt.begin(), entryExt.end(), entryExt.begin(),
+                                       [](unsigned char c) { return static_cast<char>(tolower(c)); });
 
                         if (entryExt == "ifc" && ifcContent.empty())
                         {
@@ -808,8 +835,8 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
                             if (slash != std::string::npos) key = key.substr(slash + 1);
                             auto bslash = key.rfind('\\');
                             if (bslash != std::string::npos) key = key.substr(bslash + 1);
-                            for (auto& ch : key)
-                                ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                            std::transform(key.begin(), key.end(), key.begin(),
+                                           [](unsigned char c) { return static_cast<char>(tolower(c)); });
                             zipResources[key] = std::move(buf);
                         }
                     }
@@ -823,7 +850,7 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
     return ok;
 }
 
-static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
+static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr)
 {
     // Silence spdlog unless WLX_IFC_LOG environment variable is set
     if (!GetEnvironmentVariableA("WLX_IFC_LOG", nullptr, 0))
@@ -838,8 +865,8 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
     // Detect .ifczip by extension
     std::filesystem::path fpath(filePath);
     std::string ext = fpath.extension().string();
-    for (auto& ch : ext)
-        ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(tolower(c)); });
 
     if (ext == ".ifczip")
     {
@@ -900,11 +927,58 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
     // Iterate all IFC element types and collect geometry
     try
     {
-        for (auto type : schemaManager.GetIfcElementList())
+        auto elementList = schemaManager.GetIfcElementList();
+
+        // Count total elements for progress reporting
+        size_t totalElements = 0;
+        for (auto type : elementList)
         {
+            if (type == webifc::schema::IFCOPENINGELEMENT ||
+                type == webifc::schema::IFCANNOTATION ||
+                type == webifc::schema::IFCSPACE)
+                continue;
+            totalElements += loader.GetExpressIDsWithType(type).size();
+        }
+
+        size_t processedElements = 0;
+        int lastPercent = -1;
+        auto startTime = std::chrono::steady_clock::now();
+        bool reportProgress = false;
+
+        for (auto type : elementList)
+        {
+            // Skip opening elements (voids) — they represent holes, not visible geometry
+            // Skip annotations and spaces — they produce non-physical lines (dimensions, boundaries)
+            if (type == webifc::schema::IFCOPENINGELEMENT ||
+                type == webifc::schema::IFCANNOTATION ||
+                type == webifc::schema::IFCSPACE)
+                continue;
             auto elements = loader.GetExpressIDsWithType(type);
             for (auto expressID : elements)
-                CollectFlatMesh(geometryLoader, expressID, model);
+            {
+                CollectFlatMesh(geometryLoader, expressID, type, model);
+                ++processedElements;
+
+                if (listWin && totalElements > 0)
+                {
+                    if (!reportProgress)
+                    {
+                        if (auto elapsed = std::chrono::steady_clock::now() - startTime; elapsed >= std::chrono::seconds(1))
+                            reportProgress = true;
+                    }
+                    if (reportProgress)
+                    {
+                        int pct = static_cast<int>(processedElements * 100 / totalElements);
+                        if (pct / 5 != lastPercent / 5)
+                        {
+                            lastPercent = pct;
+                            PostMessageW(GetParent(listWin), WM_COMMAND,
+                                         MAKELONG(pct, itm_percent),
+                                         (LPARAM)listWin);
+                        }
+                    }
+                }
+            }
         }
     } // end try
     catch (const std::bad_alloc&)
@@ -920,7 +994,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model)
         {
             auto repMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCREPRESENTATIONMAP);
             for (auto repMapID : repMapIDs)
-                CollectFlatMesh(geometryLoader, repMapID, model);
+                CollectFlatMesh(geometryLoader, repMapID, 0, model);
         } // end try
         catch (const std::bad_alloc&) {}
     }
@@ -964,6 +1038,8 @@ struct PluginState
 
     // Appearance
     bool darkMode = true;
+    bool wireframe = false;
+    bool ortho = false;
 
     // Camera
     float rotX = 30.0f, rotY = -45.0f;
@@ -1001,7 +1077,17 @@ static void SetupProjection(PluginState* s)
     double dist = s->model.radius * 3.0 / s->zoom;
     double nearP = dist * 0.01;
     double farP  = dist * 100.0;
-    gluPerspective(45.0, aspect, nearP, farP);
+
+    if (s->ortho)
+    {
+        double halfH = dist * tan(glm::radians(22.5));
+        double halfW = halfH * aspect;
+        glOrtho(-halfW, halfW, -halfH, halfH, nearP, farP);
+    }
+    else
+    {
+        gluPerspective(45.0, aspect, nearP, farP);
+    }
 
     glMatrixMode(GL_MODELVIEW);
 }
@@ -1023,6 +1109,8 @@ static void RenderScene(PluginState* s)
     glEnable(GL_COLOR_MATERIAL);
     glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
     glEnable(GL_NORMALIZE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     // Light: directional from upper-right-front
     GLfloat lightAmb[] = {0.15f, 0.15f, 0.15f, 1.0f};
@@ -1063,6 +1151,8 @@ static void RenderScene(PluginState* s)
             mesh.pendingPixels.shrink_to_fit();
         }
     }
+
+    glPolygonMode(GL_FRONT_AND_BACK, s->wireframe ? GL_LINE : GL_FILL);
 
     // Draw meshes
     for (const auto& mesh : s->model.meshes)
@@ -1269,10 +1359,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_ERASEBKGND:
         return 1; // suppress flicker
 
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
+
     /* ---- mouse rotation (left drag) ---- */
     case WM_LBUTTONDOWN:
     {
         if (!s) break;
+        SetFocus(hwnd);
         s->dragging = true;
         s->dragButton = 1;
         s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1287,6 +1381,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_RBUTTONDOWN:
     {
         if (!s) break;
+        SetFocus(hwnd);
         s->dragging = true;
         s->dragButton = (msg == WM_MBUTTONDOWN) ? 2 : 3;
         s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -1355,6 +1450,70 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         s->panY = 0.0f;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    }
+
+    case WM_KEYDOWN:
+    {
+        if (!s) break;
+        if (wParam == 'G')
+        {
+            s->wireframe = !s->wireframe;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == 'O')
+        {
+            s->ortho = !s->ortho;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_LEFT)
+        {
+            s->rotY -= 5.0f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_RIGHT)
+        {
+            s->rotY += 5.0f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_UP)
+        {
+            s->rotX -= 5.0f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_DOWN)
+        {
+            s->rotX += 5.0f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_ADD || wParam == VK_OEM_PLUS)
+        {
+            s->zoom *= 1.1f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_SUBTRACT || wParam == VK_OEM_MINUS)
+        {
+            s->zoom /= 1.1f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == VK_HOME)
+        {
+            s->rotX = 30.0f;
+            s->rotY = -45.0f;
+            s->zoom = 1.0f;
+            s->panX = 0.0f;
+            s->panY = 0.0f;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
     }
 
     case WM_IFC_LOAD_DONE:
@@ -1471,11 +1630,25 @@ void __stdcall ListSetDefaultParams(ListDefaultParamStruct* /*dps*/)
     // No configuration file needed for now
 }
 
-static void LoadThreadProc(HWND hwnd, std::wstring filePath, PluginState* s, uint32_t gen)
+// SEH wrapper — cannot coexist with C++ objects that have destructors in
+// the same function, so it lives in its own helper.
+static bool LoadIfcGeometrySafe(const wchar_t* path, IFCModel& model, HWND listWin = nullptr)
+{
+    __try
+    {
+        return LoadIfcGeometry(path, model, listWin);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState* s, uint32_t gen)
 {
     try
     {
-        LoadIfcGeometry(filePath.c_str(), s->model);
+        LoadIfcGeometrySafe(filePath.c_str(), s->model, hwnd);
     }
     catch (...)
     {
@@ -1529,6 +1702,7 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
     }
 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
+    SetFocus(hwnd);
 
     // Start background loading — window shows "Loading..." immediately
     s->loading = true;
@@ -1587,6 +1761,7 @@ int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, i
     std::wstring path(FileToLoad);
     s->loadThread = std::thread(LoadThreadProc, PluginWin, std::move(path), s, gen);
 
+    SetFocus(PluginWin);
     InvalidateRect(PluginWin, nullptr, FALSE);
     return LISTPLUGIN_OK;
 }
@@ -1608,9 +1783,71 @@ void __stdcall ListCloseWindow(HWND ListWin)
 
 int __stdcall ListSendCommand(HWND ListWin, int Command, int Parameter)
 {
-    (void)ListWin;
-    (void)Command;
     (void)Parameter;
+    if (!ListWin)
+        return LISTPLUGIN_ERROR;
+
+    auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(ListWin, GWLP_USERDATA));
+    if (!s)
+        return LISTPLUGIN_ERROR;
+
+    switch (Command)
+    {
+        case lc_copy:
+        {
+            // Read current OpenGL framebuffer
+            wglMakeCurrent(s->hDC, s->hGLRC);
+            int w = s->width;
+            int h = s->height;
+            if (w <= 0 || h <= 0)
+                return LISTPLUGIN_ERROR;
+
+            // Allocate a DIB section for clipboard
+            BITMAPINFOHEADER bih = {};
+            bih.biSize = sizeof(BITMAPINFOHEADER);
+            bih.biWidth = w;
+            bih.biHeight = h; // bottom-up (matches GL's pixel order)
+            bih.biPlanes = 1;
+            bih.biBitCount = 24;
+            bih.biCompression = BI_RGB;
+            bih.biSizeImage = ((w * 3 + 3) & ~3) * h;
+
+            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + bih.biSizeImage);
+            if (!hMem)
+                return LISTPLUGIN_ERROR;
+
+            auto* pData = reinterpret_cast<BYTE*>(GlobalLock(hMem));
+            memcpy(pData, &bih, sizeof(BITMAPINFOHEADER));
+
+            BYTE* pixels = pData + sizeof(BITMAPINFOHEADER);
+            int rowBytes = ((w * 3 + 3) & ~3);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glReadPixels(0, 0, w, h, GL_BGR_EXT, GL_UNSIGNED_BYTE, pixels);
+
+            // glReadPixels row stride may differ from DIB stride — re-pack if needed
+            // (with PACK_ALIGNMENT=4, both use the same 4-byte aligned stride, so no repack needed)
+
+            GlobalUnlock(hMem);
+
+            if (OpenClipboard(ListWin))
+            {
+                EmptyClipboard();
+                if (SetClipboardData(CF_DIB, hMem))
+                {
+                    CloseClipboard();
+                    return LISTPLUGIN_OK;
+                }
+                CloseClipboard();
+            }
+
+            GlobalFree(hMem);
+            return LISTPLUGIN_ERROR;
+        }
+
+        default:
+            break;
+    }
+
     return LISTPLUGIN_OK;
 }
 
@@ -1638,10 +1875,10 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     if (g_previewThread.joinable())
         g_previewThread.join();
 
-    // Load geometry in a background thread; wait up to 3 s.
+    // Load geometry in a background thread; wait up to 30 s.
     // The shared_ptr guarantees the event and model stay alive even if we time out.
     g_previewThread = std::thread([result, filePath = std::wstring(FileToLoad)]() {
-        try { result->success = LoadIfcGeometry(filePath.c_str(), result->model); }
+        try { result->success = LoadIfcGeometrySafe(filePath.c_str(), result->model); }
         catch (...) {}
         SetEvent(result->hEvent);
     });

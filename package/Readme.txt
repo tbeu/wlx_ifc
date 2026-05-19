@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.0.1.0 for Total Commander
+IFC Viewer plugin 1.0.2.0 for Total Commander
 ===============================================
 
  * License:
@@ -45,6 +45,16 @@ Features:
  * ChangeLog:
 -------------
 
+ o Version 1.0.2.0 (22.05.2026)
+   - added wireframe toggle (press G)
+   - added orthographic/perspective projection toggle (press O)
+   - added keyboard navigation: arrow keys for rotation, +/- for zoom, Home to reset view
+   - added copy to clipboard
+   - added loading progress indicator
+   - added default colors by IFC entity type
+   - fixed tokenizer crash
+   - updated CDT to v1.4.4
+   - updated spdlog to v1.17.0
  o Version 1.0.1.0 (18.05.2026)
    - fixed crashes
    - fixed texture handling
@@ -57,9 +67,9 @@ Features:
    - increased timeout for ListGetPreviewBitmapW to 30 s
  o Version 1.0.0.1 (13.05.2026)
    - first public version
-   - built with web-ifc 0.0.77, minizip-ng 4.2.1, zlib-ng 2.3.3,
-     GLM 1.0.3, spdlog 1.15.1, fast_float 8.2.5, earcut.hpp 0.12.4,
-     CDT 1.2.0, stduuid 1.0
+   - built with web-ifc v0.0.77, minizip-ng v4.2.1, zlib-ng v2.3.3,
+     GLM v1.0.3, spdlog v1.15.1, fast_float v8.2.5, earcut.hpp v2.2.4,
+     CDT v1.2.0+, stduuid v1.2.3
 
 
  * References:

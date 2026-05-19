@@ -21,13 +21,17 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+file(GENERATE OUTPUT .gitignore CONTENT "*")
+
+set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+
 include(FetchContent)
 
 # Pull in engine_web-ifc which brings web-ifc-library
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
     GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
-    GIT_TAG        1bab06604da82535463fd0a472ec31f4be01f576
+    GIT_TAG        9b94c75bffca61b0bcf1f69f4f38fab2996c6047
     SOURCE_SUBDIR  src/cpp
 )
 FetchContent_MakeAvailable(engine_web_ifc)
@@ -91,6 +95,13 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 8)
 else()
     set_target_properties(wlx_ifc PROPERTIES SUFFIX ".wlx")
 endif()
+
+# Copy binary to package/ after Release build
+add_custom_command(TARGET wlx_ifc POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E $<IF:$<CONFIG:Release>,copy_if_different,true>
+        "$<TARGET_FILE:wlx_ifc>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/package/$<TARGET_FILE_NAME:wlx_ifc>"
+)
 
 # --- stand-alone test exe (loads plugin DLL, calls ListLoadW) ---
 add_executable(test_ifc src/test_ifc.cpp)
