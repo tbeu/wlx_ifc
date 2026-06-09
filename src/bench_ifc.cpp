@@ -258,7 +258,7 @@ int wmain(int argc, wchar_t* argv[])
                 }
                 catch (...) { elementsProcessed++; }
 
-                if (type == 753842376) // IFCBEAM
+                if (type == webifc::schema::IFCBEAM)
                 {
                     auto elemEnd = Clock::now();
                     beamTimings.push_back({expressID, ms(elemStart, elemEnd), elemVerts, elemTris});

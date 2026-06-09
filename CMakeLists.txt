@@ -114,7 +114,7 @@ target_compile_definitions(test_ifc PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
 target_compile_options(test_ifc PRIVATE "/utf-8")
 
 # --- benchmark exe (profiles IFC load phases) ---
-add_executable(bench_ifc src/bench_ifc.cpp src/ifc_shared.cpp src/ifc_shared.h)
+add_executable(bench_ifc src/bench_ifc.cpp src/ifc_shared.cpp)
 target_include_directories(bench_ifc PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${engine_web_ifc_SOURCE_DIR}/src/cpp

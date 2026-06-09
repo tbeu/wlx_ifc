@@ -31,6 +31,7 @@ unsigned __stdcall WorkerProc(void* param) noexcept
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
+        SPDLOG_WARN("Worker thread crashed with structured exception");
     }
     delete p;
     return 0;
@@ -73,10 +74,10 @@ webifc::geometry::IfcGeometryProcessor CreateProcessor(
         CIRCLE_SEGMENTS,
         coordinateToOrigin,
         /*TOLERANCE_PLANE_INTERSECTION=*/1.0E-01,
-        /*TOLERANCE_PLANE_DEVIATION=*/1.0E-03,
+        /*TOLERANCE_PLANE_DEVIATION=*/3.0E-04,
         /*TOLERANCE_BACK_DEVIATION_DISTANCE=*/3.0E-04,
-        /*TOLERANCE_INSIDE_OUTSIDE_PERIMETER=*/1.0E-08,
-        /*TOLERANCE_SCALAR_EQUALITY=*/1.0E-03,
+        /*TOLERANCE_INSIDE_OUTSIDE_PERIMETER=*/1.0E-10,
+        /*TOLERANCE_SCALAR_EQUALITY=*/1.0E-04,
         /*PLANE_REFIT_ITERATIONS=*/10,
         /*BOOLEAN_UNION_THRESHOLD=*/150);
     proc.SetExportPolylines(true);
@@ -190,7 +191,7 @@ void LaunchAndWaitWorkers(
         param->fn = std::move(workerFns[w]);
 
         HANDLE h = reinterpret_cast<HANDLE>(
-            _beginthreadex(nullptr, 8 * 1024 * 1024, WorkerProc,
+            _beginthreadex(nullptr, 2 * 1024 * 1024, WorkerProc,
                            param.get(), 0, nullptr));
         if (h)
         {
@@ -216,10 +217,15 @@ void LaunchAndWaitWorkers(
         }
     }
 
-    // Rethrow first non-OOM exception
+    // Log first non-OOM exception (if any)
     for (auto& ex : workerExceptions)
         if (ex)
-            std::rethrow_exception(ex);
+        {
+            try { std::rethrow_exception(ex); }
+            catch (const std::exception& e) { SPDLOG_ERROR("Worker exception: {}", e.what()); }
+            catch (...) { SPDLOG_ERROR("Worker threw unknown exception"); }
+            break;
+        }
 }
 
 } // namespace ifc_shared

@@ -10,6 +10,9 @@
 
 #include <glm/glm.hpp>
 
+// Note: IfcSchemaManager is assumed to be read-only after construction.
+// IfcGeometryProcessor may be created per worker thread sharing the same
+// schemaManager reference, which requires read-only access for thread safety.
 namespace webifc::parsing   { class IfcLoader; }
 namespace webifc::schema    { class IfcSchemaManager; }
 namespace webifc::geometry  { class IfcGeometryProcessor; }
@@ -24,7 +27,7 @@ namespace ifc_shared
 constexpr uint32_t TAPE_SIZE        = 67108864;
 constexpr uint64_t MEMORY_LIMIT     = 2147483648ULL;
 constexpr uint32_t LINEWRITER_BUF   = 10000;
-constexpr uint16_t CIRCLE_SEGMENTS  = 8;
+constexpr uint16_t CIRCLE_SEGMENTS  = 12;
 
 // Cap the number of parallel workers to limit peak memory.
 constexpr unsigned int MAX_WORKERS = 4;
