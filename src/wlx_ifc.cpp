@@ -13,7 +13,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <functional>
+#include <process.h>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -30,6 +33,7 @@
 #include <mz_zip.h>
 #include <mz_zip_rw.h>
 
+#include "ifc_shared.h"
 #include "parsing/IfcLoader.h"
 #include "schema/IfcSchemaManager.h"
 #include "schema/ifc-schema.h"
@@ -520,21 +524,47 @@ static DefaultColor GetDefaultColorForType(uint32_t ifcType)
     }
 }
 
+// Cached raw geometry data (untransformed) for instancing.
+struct RawGeomData {
+    std::vector<double> vertexData; // x,y,z, nx,ny,nz per vertex
+    std::vector<uint32_t> indexData;
+    bool isPolygon = false;
+};
+
 // Convert a single placed geometry from web-ifc into an IFCModelMesh and
 // append it to model.meshes, expanding the bounding box.
+// geomCache: maps geometryExpressID -> cached raw geometry data.
+// When a geometry is reused, we copy from cache instead of fetching from web-ifc
+// again (web-ifc mutates geometry on each GetGeometry/Normalize cycle).
 static void CollectPlacedGeometry(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     const webifc::geometry::IfcPlacedGeometry& placed,
     uint32_t ifcType,
-    IFCModel& model)
+    IFCModel& model,
+    std::unordered_map<uint32_t, RawGeomData>& geomCache)
 {
-    webifc::geometry::IfcGeometry* geom = nullptr;
-    try { geom = &geomProc.GetGeometry(placed.geometryExpressID); }
-    catch (...) { return; }
+    // Look up or populate the cache
+    auto it = geomCache.find(placed.geometryExpressID);
+    if (it == geomCache.end())
+    {
+        webifc::geometry::IfcGeometry* geom = nullptr;
+        try { geom = &geomProc.GetGeometry(placed.geometryExpressID); }
+        catch (...) { return; }
 
-    if (geom->vertexData.empty())
-        return;
-    if (!geom->isPolygon && geom->indexData.empty())
+        if (geom->vertexData.empty())
+            return;
+        if (!geom->isPolygon && geom->indexData.empty())
+            return;
+
+        RawGeomData raw;
+        raw.vertexData = geom->vertexData;
+        raw.indexData = geom->indexData;
+        raw.isPolygon = geom->isPolygon;
+        it = geomCache.emplace(placed.geometryExpressID, std::move(raw)).first;
+    }
+
+    const RawGeomData& raw = it->second;
+    if (raw.vertexData.empty())
         return;
 
     IFCModelMesh mesh;
@@ -568,21 +598,21 @@ static void CollectPlacedGeometry(
         mesh.color[2] = static_cast<float>(placed.color.b);
         mesh.color[3] = static_cast<float>(placed.color.a);
     }
-    mesh.isPolyline = geom->isPolygon;
+    mesh.isPolyline = raw.isPolygon;
 
     const glm::dmat4& xform = placed.transformation;
     const glm::dmat3 normalMat = glm::transpose(glm::inverse(glm::dmat3(xform)));
-    size_t vertCount = geom->vertexData.size() / 6;
+    size_t vertCount = raw.vertexData.size() / 6;
 
     mesh.vertices.resize(vertCount * 6);
     for (size_t v = 0; v < vertCount; v++)
     {
-        glm::dvec4 pos(geom->vertexData[v * 6 + 0],
-                       geom->vertexData[v * 6 + 1],
-                       geom->vertexData[v * 6 + 2], 1.0);
-        glm::dvec3 nor(geom->vertexData[v * 6 + 3],
-                       geom->vertexData[v * 6 + 4],
-                       geom->vertexData[v * 6 + 5]);
+        glm::dvec4 pos(raw.vertexData[v * 6 + 0],
+                       raw.vertexData[v * 6 + 1],
+                       raw.vertexData[v * 6 + 2], 1.0);
+        glm::dvec3 nor(raw.vertexData[v * 6 + 3],
+                       raw.vertexData[v * 6 + 4],
+                       raw.vertexData[v * 6 + 5]);
 
         glm::dvec4 tpos = xform * pos;
         glm::dvec3 tnor = glm::normalize(normalMat * nor);
@@ -598,7 +628,7 @@ static void CollectPlacedGeometry(
         model.bboxMax = glm::max(model.bboxMax, glm::dvec3(tpos));
     }
 
-    mesh.indices = geom->indexData;
+    mesh.indices = raw.indexData;
     mesh.geomExpressID = placed.geometryExpressID;
     model.meshes.push_back(std::move(mesh));
 }
@@ -608,14 +638,15 @@ static void CollectFlatMesh(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     uint32_t expressID,
     uint32_t ifcType,
-    IFCModel& model)
+    IFCModel& model,
+    std::unordered_map<uint32_t, RawGeomData>& geomCache)
 {
     webifc::geometry::IfcFlatMesh flatMesh;
     try { flatMesh = geomProc.GetFlatMesh(expressID); }
     catch (...) { return; }
 
     for (const auto& placed : flatMesh.geometries)
-        CollectPlacedGeometry(geomProc, placed, ifcType, model);
+        CollectPlacedGeometry(geomProc, placed, ifcType, model, geomCache);
 }
 
 // Assign texture map UV data and pending pixel data to matching meshes.
@@ -892,16 +923,13 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
         file.close();
     }
 
-    // Set up web-ifc loader
-    constexpr uint32_t TAPE_SIZE        = 67108864;
-    constexpr uint64_t MEMORY_LIMIT     = 2147483648ULL;
-    constexpr uint32_t LINEWRITER_BUF   = 10000;
-    constexpr uint16_t CIRCLE_SEGMENTS  = 12;
-
+    // Set up web-ifc loader (single-threaded: parsing + extraction)
     webifc::schema::IfcSchemaManager schemaManager;
-    webifc::parsing::IfcLoader loader(TAPE_SIZE, MEMORY_LIMIT, LINEWRITER_BUF, schemaManager);
+    webifc::parsing::IfcLoader mainLoader(
+        ifc_shared::TAPE_SIZE, ifc_shared::MEMORY_LIMIT,
+        ifc_shared::LINEWRITER_BUF, schemaManager);
 
-    loader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
+    mainLoader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
         if (sourceOffset >= content.size())
             return 0;
         uint32_t length = static_cast<uint32_t>(
@@ -910,68 +938,75 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
         return length;
     });
 
-    // Geometry processor with default tolerances
-    webifc::geometry::IfcGeometryProcessor geometryLoader(
-        loader, schemaManager,
-        CIRCLE_SEGMENTS,
-        /*coordinateToOrigin=*/true,
-        /*TOLERANCE_PLANE_INTERSECTION=*/1.0E-01,
-        /*TOLERANCE_PLANE_DEVIATION=*/3.0E-04,
-        /*TOLERANCE_BACK_DEVIATION_DISTANCE=*/3.0E-04,
-        /*TOLERANCE_INSIDE_OUTSIDE_PERIMETER=*/1.0E-10,
-        /*TOLERANCE_SCALAR_EQUALITY=*/1.0E-04,
-        /*PLANE_REFIT_ITERATIONS=*/10,
-        /*BOOLEAN_UNION_THRESHOLD=*/150);
-    geometryLoader.SetExportPolylines(true);
+    // ---- Collect element IDs from all types (single-threaded) ----
+    size_t totalElements = 0;
+    auto typeBatches = ifc_shared::CollectTypeBatches(
+        schemaManager, mainLoader, totalElements);
 
-    // Iterate all IFC element types and collect geometry
-    try
+    // ---- Pre-compute coordination matrix (single-threaded) ----
+    // Process the first element through a temporary processor with
+    // coordinateToOrigin=true so it computes the centering offset.
+    // All workers will use this same matrix via SetCoordinationMatrix,
+    // ensuring consistent centering across all meshes.
+    glm::dmat4 coordinationMatrix =
+        ifc_shared::ComputeCoordinationMatrix(
+            mainLoader, schemaManager, typeBatches);
+
+    // ---- Parallel geometry processing ----
+    unsigned int numWorkers = std::max(1u, std::thread::hardware_concurrency());
+    if (numWorkers > ifc_shared::MAX_WORKERS)
+        numWorkers = ifc_shared::MAX_WORKERS;
+
+    // Partition elements round-robin across workers
+    struct PerWorker {
+        std::vector<std::pair<uint32_t, uint32_t>> work; // (type, expressID)
+        IFCModel localModel;
+        std::unordered_map<uint32_t, RawGeomData> geomCache;
+    };
+    std::vector<PerWorker> perWorker(numWorkers);
+
+    auto partitioned = ifc_shared::PartitionWork(typeBatches, numWorkers);
+    for (unsigned int w = 0; w < numWorkers; w++)
+        perWorker[w].work = std::move(partitioned[w]);
+
+    std::atomic<size_t> processedCount{0};
+    std::atomic<int> lastReportedPct{-1};
+    const bool reportProgress = (listWin != nullptr && totalElements > 0);
+    std::vector<std::exception_ptr> workerExceptions(numWorkers);
+
+    // Build worker functions
+    std::vector<std::function<void()>> workerFns(numWorkers);
+    for (unsigned int w = 0; w < numWorkers; w++)
     {
-        auto elementList = schemaManager.GetIfcElementList();
-
-        // Count total elements for progress reporting
-        size_t totalElements = 0;
-        for (auto type : elementList)
+        workerFns[w] = [&, w, coordinationMatrix]()
         {
-            if (type == webifc::schema::IFCOPENINGELEMENT ||
-                type == webifc::schema::IFCANNOTATION ||
-                type == webifc::schema::IFCSPACE)
-                continue;
-            totalElements += loader.GetExpressIDsWithType(type).size();
-        }
-
-        size_t processedElements = 0;
-        int lastPercent = -1;
-        auto startTime = std::chrono::steady_clock::now();
-        bool reportProgress = false;
-
-        for (auto type : elementList)
-        {
-            // Skip opening elements (voids) — they represent holes, not visible geometry
-            // Skip annotations and spaces — they produce non-physical lines (dimensions, boundaries)
-            if (type == webifc::schema::IFCOPENINGELEMENT ||
-                type == webifc::schema::IFCANNOTATION ||
-                type == webifc::schema::IFCSPACE)
-                continue;
-            auto elements = loader.GetExpressIDsWithType(type);
-            for (auto expressID : elements)
+            try
             {
-                CollectFlatMesh(geometryLoader, expressID, type, model);
-                ++processedElements;
+                // Clone the main loader — shares parsed data (no redundant
+                // parsing, no duplicate tape) while giving each worker its
+                // own cursor for thread-safe concurrent reads.
+                std::unique_ptr<webifc::parsing::IfcLoader> wLoader(mainLoader.Clone());
 
-                if (listWin && totalElements > 0)
+                auto wProc = ifc_shared::CreateProcessor(
+                    *wLoader, schemaManager, /*coordinateToOrigin=*/false);
+                // Use the pre-computed coordination matrix so all workers
+                // apply the SAME centering offset.
+                wProc.SetCoordinationMatrix(coordinationMatrix);
+
+                for (auto& [type, expressID] : perWorker[w].work)
                 {
-                    if (!reportProgress)
+                    CollectFlatMesh(wProc, expressID, type,
+                                    perWorker[w].localModel,
+                                    perWorker[w].geomCache);
+
+                    size_t done = ++processedCount;
+                    if (reportProgress && totalElements > 0)
                     {
-                        if (auto elapsed = std::chrono::steady_clock::now() - startTime; elapsed >= std::chrono::seconds(1))
-                            reportProgress = true;
-                    }
-                    if (reportProgress)
-                    {
-                        int pct = static_cast<int>(processedElements * 100 / totalElements);
-                        if (pct / 5 != lastPercent / 5)
+                        int pct = static_cast<int>(done * 100 / totalElements);
+                        int expected = lastReportedPct.load();
+                        if (pct / 5 != expected / 5 &&
+                            lastReportedPct.compare_exchange_strong(expected, pct))
                         {
-                            lastPercent = pct;
                             PostMessageW(GetParent(listWin), WM_COMMAND,
                                          MAKELONG(pct, itm_percent),
                                          (LPARAM)listWin);
@@ -979,23 +1014,53 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
                     }
                 }
             }
-        }
-    } // end try
-    catch (const std::bad_alloc&)
+            catch (const std::bad_alloc&)
+            {
+                // Worker out of memory — keep whatever was collected
+            }
+            catch (...)
+            {
+                workerExceptions[w] = std::current_exception();
+            }
+        };
+
+    }
+
+    ifc_shared::LaunchAndWaitWorkers(std::move(workerFns), workerExceptions);
+
+    // ---- Merge per-worker models ----
+    for (auto& pw : perWorker)
     {
-        // Out of memory — keep whatever meshes we managed to load
+        for (auto& mesh : pw.localModel.meshes)
+            model.meshes.push_back(std::move(mesh));
+        model.bboxMin = glm::min(model.bboxMin, pw.localModel.bboxMin);
+        model.bboxMax = glm::max(model.bboxMax, pw.localModel.bboxMax);
+    }
+
+    // Signal 100 % progress
+    if (reportProgress && totalElements > 0)
+    {
+        PostMessageW(GetParent(listWin), WM_COMMAND,
+                     MAKELONG(100, itm_percent), (LPARAM)listWin);
     }
 
     // Fallback: if no geometry was found via element instances, try type products
     // (e.g. IFCBOILERTYPE with IFCREPRESENTATIONMAP but no placed instance).
+    // Use the main loader (single-threaded).
     if (model.meshes.empty())
     {
         try
         {
-            auto repMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCREPRESENTATIONMAP);
+            // Create a temporary processor from the main loader
+            auto fallbackProc = ifc_shared::CreateProcessor(
+                mainLoader, schemaManager, /*coordinateToOrigin=*/true);
+            std::unordered_map<uint32_t, RawGeomData> fallbackCache;
+
+            auto repMapIDs = mainLoader.GetExpressIDsWithType(
+                webifc::schema::IFCREPRESENTATIONMAP);
             for (auto repMapID : repMapIDs)
-                CollectFlatMesh(geometryLoader, repMapID, 0, model);
-        } // end try
+                CollectFlatMesh(fallbackProc, repMapID, 0, model, fallbackCache);
+        }
         catch (const std::bad_alloc&) {}
     }
 
@@ -1008,11 +1073,11 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const ZipResourceMap* pZipRes = zipResources.empty() ? nullptr : &zipResources;
-    auto texMaps = ParseTextureMaps(loader, ifcDir, content, pZipRes);
+    auto texMaps = ParseTextureMaps(mainLoader, ifcDir, content, pZipRes);
     ApplyTextureMaps(texMaps, model);
 
     // --- Parse indexed colour maps (per-face colours) ---
-    ApplyColourMaps(loader, model);
+    ApplyColourMaps(mainLoader, model);
 
     CoUninitialize();
 

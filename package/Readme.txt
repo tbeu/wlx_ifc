@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.0.2.0 for Total Commander
+IFC Viewer plugin 1.0.3.0 for Total Commander
 ===============================================
 
  * License:
@@ -45,7 +45,10 @@ Features:
  * ChangeLog:
 -------------
 
- o Version 1.0.2.0 (22.05.2026)
+ o Version 1.0.3.0 (09.06.2026)
+   - improved load performance
+   - updated fast_float to v8.2.8
+ o Version 1.0.2.0 (19.05.2026)
    - added wireframe toggle (press G)
    - added orthographic/perspective projection toggle (press O)
    - added keyboard navigation: arrow keys for rotation, +/- for zoom, Home to reset view

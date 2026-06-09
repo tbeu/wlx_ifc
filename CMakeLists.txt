@@ -21,6 +21,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Enable Link Time Code Generation for Release builds
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+
 file(GENERATE OUTPUT .gitignore CONTENT "*")
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
@@ -31,7 +34,7 @@ include(FetchContent)
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
     GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
-    GIT_TAG        9b94c75bffca61b0bcf1f69f4f38fab2996c6047
+    GIT_TAG        50daff65421d2fc5a0fa356e5dab9d04ca3ca690
     SOURCE_SUBDIR  src/cpp
 )
 FetchContent_MakeAvailable(engine_web_ifc)
@@ -63,7 +66,9 @@ FetchContent_MakeAvailable(minizip_ng)
 add_library(wlx_ifc SHARED
     src/dllmain.cpp
     src/wlx_ifc.cpp
+    src/ifc_shared.cpp
     src/wlx_ifc.rc
+    src/ifc_shared.h
     src/listplug.h
     src/resource.h
 )
@@ -107,3 +112,17 @@ add_custom_command(TARGET wlx_ifc POST_BUILD
 add_executable(test_ifc src/test_ifc.cpp)
 target_compile_definitions(test_ifc PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
 target_compile_options(test_ifc PRIVATE "/utf-8")
+
+# --- benchmark exe (profiles IFC load phases) ---
+add_executable(bench_ifc src/bench_ifc.cpp src/ifc_shared.cpp src/ifc_shared.h)
+target_include_directories(bench_ifc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp/web-ifc
+)
+target_link_libraries(bench_ifc PRIVATE web-ifc-library)
+target_compile_definitions(bench_ifc PRIVATE WIN32 _WINDOWS NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+target_compile_options(bench_ifc PRIVATE "/utf-8")
+set_target_properties(bench_ifc PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
