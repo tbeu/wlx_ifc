@@ -116,49 +116,6 @@ std::vector<TypeElementBatch> CollectTypeBatches(
 }
 
 // --------------------------------------------------------------------------
-//  ComputeCoordinationMatrix
-// --------------------------------------------------------------------------
-
-glm::dmat4 ComputeCoordinationMatrix(
-    webifc::parsing::IfcLoader& loader,
-    webifc::schema::IfcSchemaManager& schemaManager,
-    const std::vector<TypeElementBatch>& typeBatches)
-{
-    glm::dmat4 matrix(1.0);
-
-    // Create a temporary processor with coordinateToOrigin=true so it
-    // computes the centering offset from the first element's geometry.
-    auto coordProc = CreateProcessor(loader, schemaManager, true);
-
-    bool found = false;
-    for (auto& tb : typeBatches)
-    {
-        for (auto id : tb.ids)
-        {
-            try
-            {
-                auto flatMesh = coordProc.GetFlatMesh(id);
-                if (!flatMesh.geometries.empty())
-                {
-                    found = true;
-                    break;
-                }
-            }
-            catch (...)
-            {
-            }
-        }
-        if (found)
-            break;
-    }
-
-    if (found)
-        matrix = coordProc.GetCoordinationMatrix();
-
-    return matrix;
-}
-
-// --------------------------------------------------------------------------
 //  PartitionWork
 // --------------------------------------------------------------------------
 

@@ -943,16 +943,9 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     auto typeBatches = ifc_shared::CollectTypeBatches(
         schemaManager, mainLoader, totalElements);
 
-    // ---- Pre-compute coordination matrix (single-threaded) ----
-    // Process the first element through a temporary processor with
-    // coordinateToOrigin=true so it computes the centering offset.
-    // All workers will use this same matrix via SetCoordinationMatrix,
-    // ensuring consistent centering across all meshes.
-    glm::dmat4 coordinationMatrix =
-        ifc_shared::ComputeCoordinationMatrix(
-            mainLoader, schemaManager, typeBatches);
-
     // ---- Parallel geometry processing ----
+    // Workers use coordinateToOrigin=false; the camera frames the model
+    // via model.center computed from the aggregate bounding box.
     unsigned int numWorkers = std::max(1u, std::thread::hardware_concurrency());
     if (numWorkers > ifc_shared::MAX_WORKERS)
         numWorkers = ifc_shared::MAX_WORKERS;
@@ -978,7 +971,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     std::vector<std::function<void()>> workerFns(numWorkers);
     for (unsigned int w = 0; w < numWorkers; w++)
     {
-        workerFns[w] = [&, w, coordinationMatrix]()
+        workerFns[w] = [&, w]()
         {
             try
             {
@@ -989,9 +982,6 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
                 auto wProc = ifc_shared::CreateProcessor(
                     *wLoader, schemaManager, /*coordinateToOrigin=*/false);
-                // Use the pre-computed coordination matrix so all workers
-                // apply the SAME centering offset.
-                wProc.SetCoordinationMatrix(coordinationMatrix);
 
                 for (auto& [type, expressID] : perWorker[w].work)
                 {

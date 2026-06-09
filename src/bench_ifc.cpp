@@ -129,11 +129,6 @@ int wmain(int argc, wchar_t* argv[])
         auto typeBatches = ifc_shared::CollectTypeBatches(
             schemaManager, loader, totalElements);
 
-        // Pre-compute coordination matrix on main thread
-        glm::dmat4 coordinationMatrix =
-            ifc_shared::ComputeCoordinationMatrix(
-                loader, schemaManager, typeBatches);
-
         unsigned int numWorkers = std::max(1u, std::thread::hardware_concurrency());
         if (numWorkers > ifc_shared::MAX_WORKERS)
             numWorkers = ifc_shared::MAX_WORKERS;
@@ -155,7 +150,7 @@ int wmain(int argc, wchar_t* argv[])
         std::vector<std::function<void()>> workerFns(numWorkers);
         for (unsigned int w = 0; w < numWorkers; w++)
         {
-            workerFns[w] = [&, w, coordinationMatrix]()
+            workerFns[w] = [&, w]()
             {
                 try
                 {
@@ -164,7 +159,6 @@ int wmain(int argc, wchar_t* argv[])
 
                     auto wProc = ifc_shared::CreateProcessor(
                         *wLoader, schemaManager, false);
-                    wProc.SetCoordinationMatrix(coordinationMatrix);
 
                     for (auto& [type, expressID] : perWorker[w].work)
                     {

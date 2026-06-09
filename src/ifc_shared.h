@@ -78,14 +78,6 @@ std::vector<TypeElementBatch> CollectTypeBatches(
     webifc::parsing::IfcLoader& loader,
     size_t& totalElements);
 
-/// Walk through the batches to find the first element with non-empty
-/// geometry, then extract its coordination (centering) matrix.
-/// Returns identity if no element has geometry.
-glm::dmat4 ComputeCoordinationMatrix(
-    webifc::parsing::IfcLoader& loader,
-    webifc::schema::IfcSchemaManager& schemaManager,
-    const std::vector<TypeElementBatch>& typeBatches);
-
 /// Round-robin partition of element (type, id) pairs across numWorkers
 /// slots.  Returns a vector of length numWorkers.
 std::vector<std::vector<std::pair<uint32_t, uint32_t>>> PartitionWork(
