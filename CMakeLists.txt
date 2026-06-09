@@ -87,6 +87,7 @@ target_compile_definitions(wlx_ifc PRIVATE
 )
 
 target_compile_options(wlx_ifc PRIVATE "/utf-8")
+target_compile_options(wlx_ifc PRIVATE "$<$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>:/arch:SSE2>")
 
 # Module-definition file for controlled exports
 set_target_properties(wlx_ifc PROPERTIES
@@ -112,6 +113,7 @@ add_custom_command(TARGET wlx_ifc POST_BUILD
 add_executable(test_ifc src/test_ifc.cpp)
 target_compile_definitions(test_ifc PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
 target_compile_options(test_ifc PRIVATE "/utf-8")
+target_compile_options(test_ifc PRIVATE "$<$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>:/arch:SSE2>")
 
 # --- benchmark exe (profiles IFC load phases) ---
 add_executable(bench_ifc src/bench_ifc.cpp src/ifc_shared.cpp)
@@ -123,6 +125,7 @@ target_include_directories(bench_ifc PRIVATE
 target_link_libraries(bench_ifc PRIVATE web-ifc-library)
 target_compile_definitions(bench_ifc PRIVATE WIN32 _WINDOWS NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
 target_compile_options(bench_ifc PRIVATE "/utf-8")
+target_compile_options(bench_ifc PRIVATE "$<$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>:/arch:SSE2>")
 set_target_properties(bench_ifc PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
