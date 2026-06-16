@@ -34,7 +34,7 @@ include(FetchContent)
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
     GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
-    GIT_TAG        50daff65421d2fc5a0fa356e5dab9d04ca3ca690
+    GIT_TAG        e9d7fe64c238489a4642dda95ae2db444c190062
     SOURCE_SUBDIR  src/cpp
 )
 FetchContent_MakeAvailable(engine_web_ifc)

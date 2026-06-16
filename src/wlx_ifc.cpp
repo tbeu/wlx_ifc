@@ -1117,7 +1117,44 @@ struct PluginState
     std::atomic<uint32_t> loadGen{0}; // generation counter to discard stale messages
     bool loading = false;    // true while background thread is running
     bool loadFailed = false; // true if loading finished with no geometry
+
+    // Status bar (toggled by key B)
+    bool showStatusBar = false;
+    double loadTimeMs = 0.0;
+    uint64_t peakMemory = 0;
+    uint32_t elementCount = 0;
+    uint32_t vertexCount = 0;
+    uint32_t triangleCount = 0;
 };
+
+/* ------------------------------------------------------------------ */
+/*  Statistics helpers                                                */
+/* ------------------------------------------------------------------ */
+
+static void ComputeModelStatistics(PluginState* s)
+{
+    uint32_t vertexCount = 0;
+    uint32_t triangleCount = 0;
+    uint32_t elementCount = 0;
+
+    for (const auto& mesh : s->model.meshes)
+    {
+        if (mesh.isPolyline)
+        {
+            elementCount++;
+        }
+        else if (!mesh.indices.empty())
+        {
+            elementCount++;
+            vertexCount += static_cast<uint32_t>(mesh.vertices.size() / 6); // 6 floats per vertex (x,y,z, nx,ny,nz)
+            triangleCount += static_cast<uint32_t>(mesh.indices.size() / 3);
+        }
+    }
+
+    s->vertexCount = vertexCount;
+    s->triangleCount = triangleCount;
+    s->elementCount = elementCount;
+}
 
 /* ------------------------------------------------------------------ */
 /*  OpenGL helpers                                                    */
@@ -1147,7 +1184,61 @@ static void SetupProjection(PluginState* s)
     glMatrixMode(GL_MODELVIEW);
 }
 
-static void RenderScene(PluginState* s)
+static void RenderStatusBar(HWND hwnd, PluginState* s)
+{
+    const int sbHeight = 23;
+    int sbTop = s->height - sbHeight;
+    if (sbTop < 0) sbTop = 0;
+
+    // Get DC for this window and render text overlay
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return;
+
+    // Background
+    HBRUSH sbBg = CreateSolidBrush(
+        s->darkMode ? RGB(45, 45, 45) : RGB(240, 240, 240));
+    RECT sbRect = {0, sbTop, s->width, s->height};
+    FillRect(hdc, &sbRect, sbBg);
+    DeleteObject(sbBg);
+
+    // Top border line
+    HPEN sbPen = CreatePen(PS_SOLID, 1,
+        s->darkMode ? RGB(80, 80, 80) : RGB(180, 180, 180));
+    HPEN oldPen = (HPEN)SelectObject(hdc, sbPen);
+    MoveToEx(hdc, 0, sbTop, nullptr);
+    LineTo(hdc, s->width, sbTop);
+    SelectObject(hdc, oldPen);
+    DeleteObject(sbPen);
+
+    // Font
+    HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HFONT oldFont = (HFONT)SelectObject(hdc, hFont);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc,
+        s->darkMode ? RGB(200, 200, 200) : RGB(60, 60, 60));
+
+    wchar_t buf[256];
+
+    // Left side: Elements, Vertices, Triangles
+    RECT leftRect = {8, sbTop, s->width / 2, s->height};
+    int len = swprintf_s(buf, L"Elements: %u  |  Vertices: %u  |  Triangles: %u",
+        s->elementCount, s->vertexCount, s->triangleCount);
+    DrawTextW(hdc, buf, -1, &leftRect,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Right side: Peak Memory, Load Time
+    RECT rightRect = {s->width / 2, sbTop, s->width - 8, s->height};
+    double memMB = s->peakMemory / (1024.0 * 1024.0);
+    swprintf_s(buf, L"Peak Memory: %.1f MB  |  Load Time: %.1f ms",
+        memMB, s->loadTimeMs);
+    DrawTextW(hdc, buf, -1, &rightRect,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT);
+
+    SelectObject(hdc, oldFont);
+    ReleaseDC(hwnd, hdc);
+}
+
+static void RenderScene(HWND hwnd, PluginState* s)
 {
     wglMakeCurrent(s->hDC, s->hGLRC);
 
@@ -1283,6 +1374,10 @@ static void RenderScene(PluginState* s)
     glDisable(GL_DEPTH_TEST);
 
     SwapBuffers(s->hDC);
+
+    // Render status bar overlay if enabled
+    if (s->showStatusBar)
+        RenderStatusBar(hwnd, s);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1406,7 +1501,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (s && s->hGLRC)
-            RenderScene(s);
+            RenderScene(hwnd, s);
         ValidateRect(hwnd, nullptr);
         return 0;
     }
@@ -1568,6 +1663,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (wParam == 'B')
+        {
+            s->showStatusBar = !s->showStatusBar;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         break;
     }
 
@@ -1601,6 +1702,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
         }
+        ComputeModelStatistics(s);
         ResetCamera(s);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -1701,6 +1803,8 @@ static bool LoadIfcGeometrySafe(const wchar_t* path, IFCModel& model, HWND listW
 
 static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState* s, uint32_t gen)
 {
+    auto startTime = std::chrono::high_resolution_clock::now();
+
     try
     {
         LoadIfcGeometrySafe(filePath.c_str(), s->model, hwnd);
@@ -1709,6 +1813,21 @@ static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState*
     {
         // Swallow all exceptions so the thread never calls std::terminate
     }
+
+    auto endTime = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
+    s->loadTimeMs = static_cast<double>(duration.count());
+
+    // Estimate peak memory as sum of vertex/index data loaded
+    uint64_t estimatedMemory = 0;
+    for (const auto& mesh : s->model.meshes)
+    {
+        estimatedMemory += mesh.vertices.size() * sizeof(float);
+        estimatedMemory += mesh.indices.size() * sizeof(uint32_t);
+        estimatedMemory += mesh.texCoords.size() * sizeof(float);
+        estimatedMemory += mesh.vertexColors.size() * sizeof(float);
+    }
+    s->peakMemory = estimatedMemory;
 
     // Try to transition 0 (running) → 2 (done).
     // If the state is already 1 (cancel), the window was destroyed and we own s.
