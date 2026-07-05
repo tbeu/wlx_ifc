@@ -5,19 +5,18 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 project(wlx_ifc LANGUAGES CXX)
 
-# Check for C++20 support
+# Check for C++17 support
 include(CheckCXXCompilerFlag)
 if(MSVC)
-    check_cxx_compiler_flag("/std:c++20" HAS_CXX20)
+    check_cxx_compiler_flag("/std:c++17" HAS_CXX17)
 else()
-    check_cxx_compiler_flag("-std=c++20" HAS_CXX20)
+    check_cxx_compiler_flag("-std=c++17" HAS_CXX17)
 endif()
-if(NOT HAS_CXX20)
-    message(FATAL_ERROR "A C++20 capable compiler is required to build this project.")
+if(NOT HAS_CXX17)
+    message(FATAL_ERROR "A C++17 capable compiler is required to build this project.")
 endif()
 
-# C++20 standard is propagated from web-ifc-library's PUBLIC compile options
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -34,9 +33,12 @@ include(FetchContent)
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
     GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
-    GIT_TAG        e9d7fe64c238489a4642dda95ae2db444c190062
+    GIT_TAG        1b93d41b0fdf0261f4d19392f6e23e9f9f6737eb
     SOURCE_SUBDIR  src/cpp
 )
+# web-ifc-test uses C++17 string_view literals in a way that is not accepted by
+# VS 2017 without an explicit using-directive; disable the test executables.
+set(BUILD_TESTING OFF)
 FetchContent_MakeAvailable(engine_web_ifc)
 
 # Pull in minizip-ng for IFCZIP support — minimal config
@@ -58,7 +60,7 @@ set(MZ_DECOMPRESS_ONLY ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(minizip_ng
     GIT_REPOSITORY https://github.com/zlib-ng/minizip-ng.git
-    GIT_TAG        4.2.1
+    GIT_TAG        4.2.2
 )
 FetchContent_MakeAvailable(minizip_ng)
 
