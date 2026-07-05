@@ -80,11 +80,33 @@ struct IFCModelMesh
     // Decoded RGBA pixels awaiting GL upload (decoded during loading with COM active)
     std::vector<uint8_t> pendingPixels;
     UINT pendingTexW = 0, pendingTexH = 0;
+    // Per-mesh bounding box (computed after loading)
+    glm::dvec3 bboxMin{1e30};
+    glm::dvec3 bboxMax{-1e30};
+    // IFC element metadata for hover popup
+    std::string elementType;
+    uint32_t expressID = 0;
+};
+
+struct IFCProperty
+{
+    std::string name;
+    std::string value;
+    std::string unit;
+};
+
+struct IFCPropertySet
+{
+    std::string name;
+    std::vector<IFCProperty> properties;
 };
 
 struct IFCModel
 {
     std::vector<IFCModelMesh> meshes;
+    std::unordered_map<uint32_t, std::vector<IFCPropertySet>> elementProperties;
+    std::unordered_map<uint32_t, std::string> unitMap; // expressID -> display unit
+    std::unordered_map<std::string, std::string> projectUnits; // UnitType -> display unit
     glm::dvec3 bboxMin{1e30};
     glm::dvec3 bboxMax{-1e30};
     glm::dvec3 center{0.0};
@@ -93,6 +115,9 @@ struct IFCModel
     void clear()
     {
         meshes.clear();
+        elementProperties.clear();
+        unitMap.clear();
+        projectUnits.clear();
         bboxMin = glm::dvec3(1e30);
         bboxMax = glm::dvec3(-1e30);
         center  = glm::dvec3(0.0);
@@ -118,6 +143,31 @@ struct IFCModel
         radius = glm::length(ext) * 0.5;
         if (radius < 1e-6)
             radius = 1.0;
+    }
+
+    void computeMeshBounds()
+    {
+        for (auto& mesh : meshes)
+        {
+            if (mesh.vertices.empty())
+                continue;
+            double minX = 1e30, minY = 1e30, minZ = 1e30;
+            double maxX = -1e30, maxY = -1e30, maxZ = -1e30;
+            for (size_t v = 0; v < mesh.vertices.size() / 6; v++)
+            {
+                double x = mesh.vertices[v * 6 + 0];
+                double y = mesh.vertices[v * 6 + 1];
+                double z = mesh.vertices[v * 6 + 2];
+                if (x < minX) minX = x;
+                if (y < minY) minY = y;
+                if (z < minZ) minZ = z;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+                if (z > maxZ) maxZ = z;
+            }
+            mesh.bboxMin = glm::dvec3(minX, minY, minZ);
+            mesh.bboxMax = glm::dvec3(maxX, maxY, maxZ);
+        }
     }
 };
 
@@ -544,6 +594,8 @@ static void CollectPlacedGeometry(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     const webifc::geometry::IfcPlacedGeometry& placed,
     uint32_t ifcType,
+    uint32_t expressID,
+    const std::string& elementType,
     IFCModel& model,
     std::unordered_map<uint32_t, RawGeomData>& geomCache)
 {
@@ -634,6 +686,8 @@ static void CollectPlacedGeometry(
 
     mesh.indices = raw.indexData;
     mesh.geomExpressID = placed.geometryExpressID;
+    mesh.expressID = expressID;
+    mesh.elementType = elementType;
     model.meshes.push_back(std::move(mesh));
 }
 
@@ -642,6 +696,7 @@ static void CollectFlatMesh(
     webifc::geometry::IfcGeometryProcessor& geomProc,
     uint32_t expressID,
     uint32_t ifcType,
+    const std::string& elementType,
     IFCModel& model,
     std::unordered_map<uint32_t, RawGeomData>& geomCache)
 {
@@ -650,7 +705,7 @@ static void CollectFlatMesh(
     catch (...) { return; }
 
     for (const auto& placed : flatMesh.geometries)
-        CollectPlacedGeometry(geomProc, placed, ifcType, model, geomCache);
+        CollectPlacedGeometry(geomProc, placed, ifcType, expressID, elementType, model, geomCache);
 }
 
 // Assign texture map UV data and pending pixel data to matching meshes.
@@ -887,6 +942,538 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
 // Forward declarations
 static void ComputeSharpEdges(IFCModel& model);
 
+// Convert a UTF-8 encoded std::string to a Windows wide string.
+static std::wstring Utf8ToWide(const std::string& utf8)
+{
+    if (utf8.empty())
+        return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                  static_cast<int>(utf8.size()), nullptr, 0);
+    if (len <= 0)
+        return {};
+    std::wstring wide(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                        static_cast<int>(utf8.size()), wide.data(), len);
+    return wide;
+}
+
+// Read a string argument if the current token is a STRING, otherwise return empty.
+static std::string ReadOptionalStringArg(webifc::parsing::IfcLoader& loader)
+{
+    auto tt = loader.GetTokenType();
+    if (tt == webifc::parsing::IfcTokenType::STRING)
+    {
+        loader.StepBack();
+        return loader.GetDecodedStringArgument();
+    }
+    return {};
+}
+
+// Read an IFC value at the current read position and advance past it.
+// Strips common IFC type wrappers (IFCLABEL, IFCIDENTIFIER, IFCBOOLEAN, ...)
+// and formats booleans / empty values for display.
+static std::string ReadIfcValueArg(webifc::parsing::IfcLoader& loader)
+{
+    auto tt = loader.GetTokenType();
+    switch (tt)
+    {
+    case webifc::parsing::IfcTokenType::SET_BEGIN:
+    {
+        // Recursively read all values inside the set
+        std::string inner;
+        bool first = true;
+        while (true)
+        {
+            auto elemTT = loader.GetTokenType();
+            if (elemTT == webifc::parsing::IfcTokenType::SET_END)
+                break;
+            if (!first) inner += ", ";
+            first = false;
+            loader.StepBack();
+            inner += ReadIfcValueArg(loader);
+        }
+        return "(" + inner + ")";
+    }
+    case webifc::parsing::IfcTokenType::STRING:
+    {
+        loader.StepBack();
+        std::string s = loader.GetDecodedStringArgument();
+        return s.empty() ? "\xF0\x9F\x9B\x87" : s; // U+1F6C7 (no entry sign) for empty string
+    }
+    case webifc::parsing::IfcTokenType::REAL:
+        loader.StepBack();
+        return std::to_string(loader.GetDoubleArgument());
+    case webifc::parsing::IfcTokenType::INTEGER:
+        loader.StepBack();
+        return std::to_string(loader.GetIntArgument());
+    case webifc::parsing::IfcTokenType::ENUM:
+    {
+        loader.StepBack();
+        std::string e = std::string(loader.GetDecodedStringArgument());
+        if (e == ".T." || e == "T") return "\xE2\x9C\x94"; // heavy check mark
+        if (e == ".F." || e == "F") return "\xE2\x9C\x96"; // heavy multiplication x
+        if (e == ".U.") return "?";
+        return e;
+    }
+    case webifc::parsing::IfcTokenType::LABEL:
+    {
+        loader.StepBack();
+        std::string labelName(loader.GetStringArgument());
+        std::string inner = ReadIfcValueArg(loader); // reads the following value/set
+
+        // Strip surrounding parentheses from typed values like IFCLABEL('X')
+        if (!inner.empty() && inner.front() == '(' && inner.back() == ')')
+            inner = inner.substr(1, inner.size() - 2);
+
+        if (inner.empty() || inner == "()" || inner == "-" || inner == "?")
+            return "\xF0\x9F\x9B\x87";
+
+        if (labelName == "IFCBOOLEAN")
+        {
+            if (inner == "\xE2\x9C\x94" || inner == ".T." || inner == "T") return "\xE2\x9C\x94";
+            if (inner == "\xE2\x9C\x96" || inner == ".F." || inner == "F") return "\xE2\x9C\x96";
+        }
+
+        return inner;
+    }
+    case webifc::parsing::IfcTokenType::EMPTY:
+        return "\xF0\x9F\x9B\x87";
+    default:
+        return "?";
+    }
+}
+
+// Map an IFC SI-unit enum name (e.g. "METRE", "SQUARE_METRE") to a display symbol.
+static std::string MapSiUnitName(const std::string& name)
+{
+    static const std::unordered_map<std::string, std::string> kMap = {
+        {"METRE", "m"},
+        {"SQUARE_METRE", "m\xC2\xB2"},
+        {"CUBIC_METRE", "m\xC2\xB3"},
+        {"GRAM", "g"},
+        {"KILOGRAM", "kg"},
+        {"SECOND", "s"},
+        {"AMPERE", "A"},
+        {"KELVIN", "K"},
+        {"MOLE", "mol"},
+        {"CANDELA", "cd"},
+        {"RADIAN", "rad"},
+        {"STERADIAN", "sr"},
+        {"HERTZ", "Hz"},
+        {"NEWTON", "N"},
+        {"PASCAL", "Pa"},
+        {"JOULE", "J"},
+        {"WATT", "W"},
+        {"COULOMB", "C"},
+        {"VOLT", "V"},
+        {"FARAD", "F"},
+        {"OHM", "\xCE\xA9"},
+        {"SIEMENS", "S"},
+        {"WEBER", "Wb"},
+        {"TESLA", "T"},
+        {"HENRY", "H"},
+        {"DEGREE_CELSIUS", "\xC2\xB0" "C"},
+        {"LUMEN", "lm"},
+        {"LUX", "lx"},
+        {"BECQUEREL", "Bq"},
+        {"GRAY", "Gy"},
+        {"SIEVERT", "Sv"},
+        {"METRE_PER_SECOND", "m/s"},
+        {"METRE_PER_SECOND_SQUARED", "m/s\xC2\xB2"},
+        {"CUBIC_METRE_PER_SECOND", "m\xC2\xB3/s"},
+        {"LITRE", "l"},
+        {"WATT_PER_SQUARE_METRE", "W/m\xC2\xB2"},
+        {"CANDELA_PER_SQUARE_METRE", "cd/m\xC2\xB2"},
+    };
+    auto it = kMap.find(name);
+    return (it != kMap.end()) ? it->second : name;
+}
+
+// Map an IFC SI prefix enum name (e.g. "MILLI", "KILO") to a display prefix.
+static std::string MapSiPrefix(const std::string& prefix)
+{
+    static const std::unordered_map<std::string, std::string> kMap = {
+        {"EXA", "E"}, {"PETA", "P"}, {"TERA", "T"}, {"GIGA", "G"},
+        {"MEGA", "M"}, {"KILO", "k"}, {"HECTO", "h"}, {"DECA", "da"},
+        {"DECI", "d"}, {"CENTI", "c"}, {"MILLI", "m"}, {"MICRO", "\xC2\xB5"},
+        {"NANO", "n"}, {"PICO", "p"}, {"FEMTO", "f"}, {"ATTO", "a"}
+    };
+    auto it = kMap.find(prefix);
+    return (it != kMap.end()) ? it->second : prefix;
+}
+
+// Read an IFC enum argument and return its raw text (without dots).
+static std::string ReadEnumArg(webifc::parsing::IfcLoader& loader)
+{
+    auto tt = loader.GetTokenType();
+    if (tt == webifc::parsing::IfcTokenType::ENUM)
+    {
+        loader.StepBack();
+        return std::string(loader.GetDecodedStringArgument());
+    }
+    if (tt == webifc::parsing::IfcTokenType::EMPTY)
+        return {};
+    // Some files use STRING for names; accept that too
+    if (tt == webifc::parsing::IfcTokenType::STRING)
+    {
+        loader.StepBack();
+        return loader.GetDecodedStringArgument();
+    }
+    return {};
+}
+
+// Derive the IFC UnitType enum name (e.g. PLANEANGLEUNIT) from a measure type
+// name (e.g. IFCPLANEANGLEMEASURE).
+static std::string MeasureTypeToUnitType(const std::string& measureType)
+{
+    if (measureType.compare(0, 3, "IFC") != 0)
+        return {};
+    std::string s = measureType.substr(3);
+    auto pos = s.rfind("MEASURE");
+    if (pos != std::string::npos)
+    {
+        s.replace(pos, 7, "UNIT");
+        return s;
+    }
+    return {};
+}
+
+// Infer a display unit from a typed measure name (e.g. IFCTHERMALTRANSMITTANCEMEASURE)
+// when the property's explicit Unit reference is empty.
+static std::string InferUnitFromMeasureType(const std::string& measureType)
+{
+    static const std::unordered_map<std::string, std::string> kMap = {
+        {"IFCLENGTHMEASURE", "m"},
+        {"IFCPOSITIVELENGTHMEASURE", "m"},
+        {"IFCNONNEGATIVELENGTHMEASURE", "m"},
+        {"IFCDISTANCEMEASURE", "m"},
+        {"IFCAREAMEASURE", "m\xC2\xB2"},
+        {"IFCPOSITIVEAREAMEASURE", "m\xC2\xB2"},
+        {"IFCVOLUMEMEASURE", "m\xC2\xB3"},
+        {"IFCPOSITIVEVOLUMEMEASURE", "m\xC2\xB3"},
+        {"IFCMASSMEASURE", "kg"},
+        {"IFCPOSITIVEMASSMEASURE", "kg"},
+        {"IFCTIMEMEASURE", "s"},
+        {"IFCRATIOMEASURE", ""},
+        {"IFCNORMALISEDRATIOMEASURE", ""},
+        {"IFCPOSITIVERATIOMEASURE", ""},
+        {"IFCCOUNTMEASURE", ""},
+        {"IFCNUMERICMEASURE", ""},
+        {"IFCPHMEASURE", ""},
+        {"IFCPLANEANGLEMEASURE", "rad"},
+        {"IFCPOSITIVEPLANEANGLEMEASURE", "rad"},
+        {"IFCSOLIDANGLEMEASURE", "sr"},
+        {"IFCTHERMALTRANSMITTANCEMEASURE", "W/(m\xC2\xB2\xC2\xB7K)"},
+        {"IFCHEATFLUXDENSITYMEASURE", "W/m\xC2\xB2"},
+        {"IFCPOWERMEASURE", "W"},
+        {"IFCTEMPERATUREMEASURE", "\xC2\xB0" "C"},
+        {"IFCTHERMODYNAMICTEMPERATUREMEASURE", "K"},
+        {"IFCTHERMALRESISTANCEMEASURE", "m\xC2\xB2\xC2\xB7K/W"},
+        {"IFCTHERMALCONDUCTIVITYMEASURE", "W/(m\xC2\xB7K)"},
+        {"IFCTHERMALADMITTANCEMEASURE", "W/(m\xC2\xB2\xC2\xB7K)"},
+        {"IFCTHERMALEXPANSIONCOEFFICIENTMEASURE", "1/K"},
+        {"IFCTEMPERATUREGRADIENTMEASURE", "K/m"},
+        {"IFCTEMPERATURERATEOFCHANGEMEASURE", "K/s"},
+        {"IFCFREQUENCYMEASURE", "Hz"},
+        {"IFCROTATIONALFREQUENCYMEASURE", "Hz"},
+        {"IFCFORCEMEASURE", "N"},
+        {"IFCPRESSUREMEASURE", "Pa"},
+        {"IFCPOSITIVEPRESSUREMEASURE", "Pa"},
+        {"IFCENERGYMEASURE", "J"},
+        {"IFCHEATINGVALUEMEASURE", "J/kg"},
+        {"IFCSPECIFICHEATCAPACITYMEASURE", "J/(kg\xC2\xB7K)"},
+        {"IFCANGULARVELOCITYMEASURE", "rad/s"},
+        {"IFCLINEARVELOCITYMEASURE", "m/s"},
+        {"IFCACCELERATIONMEASURE", "m/s\xC2\xB2"},
+        {"IFCILLUMINANCEMEASURE", "lx"},
+        {"IFCLUMINOUSFLUXMEASURE", "lm"},
+        {"IFCLUMINOUSINTENSITYMEASURE", "cd"},
+        {"IFCLUMINOUSINTENSITYDISTRIBUTIONMEASURE", "cd/m\xC2\xB2"},
+        {"IFCELECTRICCURRENTMEASURE", "A"},
+        {"IFCELECTRICVOLTAGEMEASURE", "V"},
+        {"IFCELECTRICRESISTANCEMEASURE", "\xCE\xA9"},
+        {"IFCELECTRICCONDUCTANCEMEASURE", "S"},
+        {"IFCELECTRICCAPACITANCEMEASURE", "F"},
+        {"IFCELECTRICINDUCTANCEMEASURE", "H"},
+        {"IFCELECTRICCHARGEMEASURE", "C"},
+        {"IFCMAGNETICFLUXMEASURE", "Wb"},
+        {"IFCMAGNETICFLUXDENSITYMEASURE", "T"},
+        {"IFCABSORBEDDOSEMEASURE", "Gy"},
+        {"IFCDOSEEQUIVALENTMEASURE", "Sv"},
+        {"IFCRADIOACTIVITYMEASURE", "Bq"},
+        {"IFCMASSDENSITYMEASURE", "kg/m\xC2\xB3"},
+        {"IFCMASSFLOWRATEMEASURE", "kg/s"},
+        {"IFCMASSPERLENGTHMEASURE", "kg/m"},
+        {"IFCVOLUMETRICFLOWRATEMEASURE", "m\xC2\xB3/s"},
+        {"IFCAREADENSITYMEASURE", "kg/m\xC2\xB2"},
+        {"IFCTORQUEMEASURE", "N\xC2\xB7m"},
+        {"IFCLINEARFORCEMEASURE", "N/m"},
+        {"IFCPLANARFORCEMEASURE", "N/m"},
+        {"IFCLINEARMOMENTMEASURE", "N\xC2\xB7m"},
+        {"IFCLINEARSTIFFNESSMEASURE", "N/m"},
+        {"IFCROTATIONALSTIFFNESSMEASURE", "N\xC2\xB7m/rad"},
+        {"IFCMODULUSOFELASTICITYMEASURE", "Pa"},
+        {"IFCSHEARMODULUSMEASURE", "Pa"},
+        {"IFCMOMENTOFINERTIAMEASURE", "m\xE2\x81\xB4"},
+        {"IFCSECTIONMODULUSMEASURE", "m\xC2\xB3"},
+        {"IFCKINEMATICVISCOSITYMEASURE", "m\xC2\xB2/s"},
+        {"IFCDYNAMICVISCOSITYMEASURE", "Pa\xC2\xB7s"},
+        {"IFCMOLECULARWEIGHTMEASURE", "g/mol"},
+        {"IFCSOUNDPOWERMEASURE", "W"},
+        {"IFCSOUNDPRESSUREMEASURE", "Pa"},
+        {"IFCMONETARYMEASURE", ""},
+    };
+    auto it = kMap.find(measureType);
+    return (it != kMap.end()) ? it->second : std::string();
+}
+
+// Parse IFC unit entities (IfcSIUnit, IfcConversionBasedUnit, IfcDerivedUnit)
+// and build model.unitMap keyed by unit expressID. Also parses IfcUnitAssignment
+// to build model.projectUnits (UnitType -> display unit).
+static void LoadIfcUnits(webifc::parsing::IfcLoader& loader, IFCModel& model)
+{
+    model.unitMap.clear();
+    model.projectUnits.clear();
+
+    // IfcSIUnit: Arg2=Prefix, Arg3=Name
+    auto siUnitIDs = loader.GetExpressIDsWithType(webifc::schema::IFCSIUNIT);
+    for (uint32_t uid : siUnitIDs)
+    {
+        loader.MoveToArgumentOffset(uid, 2);
+        std::string prefix = ReadEnumArg(loader);
+        loader.MoveToArgumentOffset(uid, 3);
+        std::string name = ReadEnumArg(loader);
+
+        std::string display = MapSiPrefix(prefix) + MapSiUnitName(name);
+        if (display.empty())
+            display = name;
+        model.unitMap[uid] = display;
+    }
+
+    // IfcConversionBasedUnit: Arg2=Name(string)
+    auto convUnitIDs = loader.GetExpressIDsWithType(webifc::schema::IFCCONVERSIONBASEDUNIT);
+    for (uint32_t uid : convUnitIDs)
+    {
+        loader.MoveToArgumentOffset(uid, 2);
+        std::string name = ReadOptionalStringArg(loader);
+        if (name == "DEGREE")
+            name = "\xC2\xB0";
+        else if (name.empty())
+            name = "unit";
+        model.unitMap[uid] = name;
+    }
+
+    // IfcDerivedUnit: Arg2=Name(string, optional)
+    auto derivedUnitIDs = loader.GetExpressIDsWithType(webifc::schema::IFCDERIVEDUNIT);
+    for (uint32_t uid : derivedUnitIDs)
+    {
+        loader.MoveToArgumentOffset(uid, 2);
+        std::string name = ReadOptionalStringArg(loader);
+        if (name.empty())
+        {
+            loader.MoveToArgumentOffset(uid, 1);
+            name = ReadEnumArg(loader);
+        }
+        if (name.empty())
+            name = "derived unit";
+        model.unitMap[uid] = name;
+    }
+
+    // IfcMonetaryUnit: Arg0=Currency (enum)
+    auto monUnitIDs = loader.GetExpressIDsWithType(webifc::schema::IFCMONETARYUNIT);
+    for (uint32_t uid : monUnitIDs)
+    {
+        loader.MoveToArgumentOffset(uid, 0);
+        std::string currency = ReadEnumArg(loader);
+        if (currency.empty())
+            currency = "?";
+        model.unitMap[uid] = currency;
+    }
+
+    // IfcUnitAssignment: Arg0=Units (set of unit refs) -> build UnitType -> unit map
+    auto unitAssignmentIDs = loader.GetExpressIDsWithType(webifc::schema::IFCUNITASSIGNMENT);
+    for (uint32_t uaID : unitAssignmentIDs)
+    {
+        loader.MoveToArgumentOffset(uaID, 0);
+        auto unitOffsets = loader.GetSetArgument();
+        for (uint32_t off : unitOffsets)
+        {
+            if (loader.GetTokenType(off) != webifc::parsing::IfcTokenType::REF)
+                continue;
+            uint32_t unitID = loader.GetRefArgument(off);
+            if (!loader.IsValidExpressID(unitID))
+                continue;
+
+            uint32_t uType = loader.GetLineType(unitID);
+            if (uType == webifc::schema::IFCMONETARYUNIT)
+            {
+                auto it = model.unitMap.find(unitID);
+                if (it != model.unitMap.end())
+                    model.projectUnits["MONETARYUNIT"] = it->second;
+                continue;
+            }
+            if (uType != webifc::schema::IFCSIUNIT &&
+                uType != webifc::schema::IFCCONVERSIONBASEDUNIT &&
+                uType != webifc::schema::IFCDERIVEDUNIT)
+                continue;
+
+            // Arg 1 of all three unit types is UnitType enum
+            loader.MoveToArgumentOffset(unitID, 1);
+            std::string unitTypeName = ReadEnumArg(loader);
+            if (unitTypeName.empty())
+                continue;
+
+            auto it = model.unitMap.find(unitID);
+            if (it != model.unitMap.end())
+                model.projectUnits[unitTypeName] = it->second;
+        }
+    }
+}
+
+// Parse IFC property sets attached to elements via IfcRelDefinesByProperties
+// and store them in model.elementProperties keyed by element expressID.
+static void LoadIfcProperties(webifc::parsing::IfcLoader& loader, IFCModel& model)
+{
+    model.elementProperties.clear();
+
+    auto relIDs = loader.GetExpressIDsWithType(webifc::schema::IFCRELDEFINESBYPROPERTIES);
+    for (uint32_t relID : relIDs)
+    {
+        // Arg 4 = RelatedObjects (set of element refs)
+        loader.MoveToArgumentOffset(relID, 4);
+        auto relatedOffsets = loader.GetSetArgument();
+        if (relatedOffsets.empty())
+            continue;
+
+        std::vector<uint32_t> relatedObjects;
+        relatedObjects.reserve(relatedOffsets.size());
+        for (uint32_t off : relatedOffsets)
+        {
+            if (loader.GetTokenType(off) == webifc::parsing::IfcTokenType::REF)
+                relatedObjects.push_back(loader.GetRefArgument(off));
+        }
+        if (relatedObjects.empty())
+            continue;
+
+        // Arg 5 = RelatingPropertyDefinition (ref)
+        loader.MoveToArgumentOffset(relID, 5);
+        uint32_t propDefID = loader.GetRefArgument();
+        if (!loader.IsValidExpressID(propDefID))
+            continue;
+
+        uint32_t propDefType = loader.GetLineType(propDefID);
+        if (propDefType != webifc::schema::IFCPROPERTYSET)
+            continue;
+
+        // Property set name (Arg 2)
+        loader.MoveToArgumentOffset(propDefID, 2);
+        std::string psName = ReadOptionalStringArg(loader);
+        if (psName.empty())
+            psName = "PropertySet";
+
+        // Arg 4 = HasProperties (set of property refs)
+        loader.MoveToArgumentOffset(propDefID, 4);
+        auto propOffsets = loader.GetSetArgument();
+
+        std::vector<uint32_t> propIDs;
+        propIDs.reserve(propOffsets.size());
+        for (uint32_t off : propOffsets)
+        {
+            if (loader.GetTokenType(off) == webifc::parsing::IfcTokenType::REF)
+                propIDs.push_back(loader.GetRefArgument(off));
+        }
+
+        IFCPropertySet pset;
+        pset.name = psName;
+
+        for (uint32_t propID : propIDs)
+        {
+            if (!loader.IsValidExpressID(propID))
+                continue;
+            uint32_t propType = loader.GetLineType(propID);
+
+            if (propType == webifc::schema::IFCPROPERTYSINGLEVALUE)
+            {
+                // Arg 0 = Name
+                loader.MoveToArgumentOffset(propID, 0);
+                std::string propName = ReadOptionalStringArg(loader);
+                if (propName.empty())
+                    propName = "Property";
+
+                // Arg 2 = NominalValue
+                loader.MoveToArgumentOffset(propID, 2);
+                std::string inferredUnit;
+                auto valTT = loader.GetTokenType();
+                if (valTT == webifc::parsing::IfcTokenType::LABEL)
+                {
+                    loader.StepBack();
+                    std::string measureType(loader.GetStringArgument());
+                    inferredUnit = InferUnitFromMeasureType(measureType);
+                    // Override with the project's unit for this measure type if available
+                    std::string unitTypeName = MeasureTypeToUnitType(measureType);
+                    if (!unitTypeName.empty())
+                    {
+                        auto puIt = model.projectUnits.find(unitTypeName);
+                        if (puIt != model.projectUnits.end())
+                            inferredUnit = puIt->second;
+                    }
+                    loader.MoveToArgumentOffset(propID, 2);
+                }
+                std::string valueStr = ReadIfcValueArg(loader);
+
+                // Arg 3 = Unit (optional ref)
+                loader.MoveToArgumentOffset(propID, 3);
+                std::string unit;
+                auto unitTT = loader.GetTokenType();
+                if (unitTT == webifc::parsing::IfcTokenType::REF)
+                {
+                    loader.StepBack();
+                    uint32_t unitID = loader.GetRefArgument();
+                    auto uIt = model.unitMap.find(unitID);
+                    if (uIt != model.unitMap.end())
+                        unit = uIt->second;
+                    else
+                        unit = "*";
+                }
+                if (unit.empty() && !inferredUnit.empty())
+                    unit = inferredUnit;
+
+                pset.properties.push_back({propName, valueStr, unit});
+            }
+            else if (propType == webifc::schema::IFCPROPERTYENUMERATEDVALUE)
+            {
+                loader.MoveToArgumentOffset(propID, 0);
+                std::string propName = ReadOptionalStringArg(loader);
+                if (propName.empty())
+                    propName = "Property";
+                pset.properties.push_back({propName, "(enumerated)", {}});
+            }
+            else if (propType == webifc::schema::IFCPROPERTYBOUNDEDVALUE)
+            {
+                loader.MoveToArgumentOffset(propID, 0);
+                std::string propName = ReadOptionalStringArg(loader);
+                if (propName.empty())
+                    propName = "Property";
+                pset.properties.push_back({propName, "(bounded)", {}});
+            }
+            else if (propType == webifc::schema::IFCPROPERTYLISTVALUE)
+            {
+                loader.MoveToArgumentOffset(propID, 0);
+                std::string propName = ReadOptionalStringArg(loader);
+                if (propName.empty())
+                    propName = "Property";
+                pset.properties.push_back({propName, "(list)", {}});
+            }
+        }
+
+        // Attach the parsed property set to every related element
+        for (uint32_t elemID : relatedObjects)
+        {
+            model.elementProperties[elemID].push_back(pset);
+        }
+    }
+}
+
 static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr)
 {
     // Silence spdlog unless WLX_IFC_LOG environment variable is set
@@ -964,6 +1551,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
         for (const auto& tb : typeBatches)
         {
             bool found = false;
+            std::string typeName(schemaManager.IfcTypeCodeToType(tb.type));
             for (auto id : tb.ids)
             {
                 webifc::geometry::IfcFlatMesh flatMesh;
@@ -978,7 +1566,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
                 seededExpressID = id;
 
                 // Keep this geometry so we don't process it again in workers.
-                CollectFlatMesh(coordProc, id, tb.type, model, seedCache);
+                CollectFlatMesh(coordProc, id, tb.type, typeName, model, seedCache);
                 found = true;
                 break;
             }
@@ -1036,7 +1624,8 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
                 for (auto& [type, expressID] : perWorker[w].work)
                 {
-                    CollectFlatMesh(wProc, expressID, type,
+                    std::string typeName(schemaManager.IfcTypeCodeToType(type));
+                    CollectFlatMesh(wProc, expressID, type, typeName,
                                     perWorker[w].localModel,
                                     perWorker[w].geomCache);
 
@@ -1099,9 +1688,13 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
             auto repMapIDs = mainLoader.GetExpressIDsWithType(
                 webifc::schema::IFCREPRESENTATIONMAP);
+            std::string fallbackType(schemaManager.IfcTypeCodeToType(
+                webifc::schema::IFCREPRESENTATIONMAP));
             for (auto repMapID : repMapIDs)
-                CollectFlatMesh(fallbackProc, repMapID, 0, model, fallbackCache);
-        }
+                CollectFlatMesh(fallbackProc, repMapID,
+                                webifc::schema::IFCREPRESENTATIONMAP,
+                                fallbackType, model, fallbackCache);
+        } // end try
         catch (const std::bad_alloc&) {}
     }
 
@@ -1120,6 +1713,15 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     // --- Parse indexed colour maps (per-face colours) ---
     ApplyColourMaps(mainLoader, model);
 
+    // --- Parse IFC property sets for hover popup ---
+    try
+    {
+        LoadIfcUnits(loader, model);
+        LoadIfcProperties(loader, model);
+    }
+    catch (const std::bad_alloc&) {}
+    catch (...) {}
+
     CoUninitialize();
 
     // Release the (potentially large) file content buffer
@@ -1127,6 +1729,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     content.shrink_to_fit();
 
     model.computeBounds();
+    model.computeMeshBounds();
 
     // Detect sharp edges across all meshes (cross-mesh aware).
     ComputeSharpEdges(model);
@@ -1174,13 +1777,18 @@ struct PluginState
     bool loading = false;    // true while background thread is running
     bool loadFailed = false; // true if loading finished with no geometry
 
-    // Status bar (toggled by key B)
+    // Status bar (toggled by key S)
     bool showStatusBar = false;
     double loadTimeMs = 0.0;
     uint64_t peakMemory = 0;
     uint32_t elementCount = 0;
     uint32_t vertexCount = 0;
     uint32_t triangleCount = 0;
+
+    // Hover/entity inspection
+    size_t hoveredMeshIndex = SIZE_MAX;
+    bool showPopup = false;            // show property popup on hover (toggle with 'B')
+    POINT cursorPos{};
 };
 
 /* ------------------------------------------------------------------ */
@@ -1394,7 +2002,7 @@ static void RenderStatusBar(HWND hwnd, PluginState* s)
     ReleaseDC(hwnd, hdc);
 }
 
-static void RenderScene(HWND hwnd, PluginState* s)
+static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
 {
     wglMakeCurrent(s->hDC, s->hGLRC);
 
@@ -1469,8 +2077,9 @@ static void RenderScene(HWND hwnd, PluginState* s)
     }
 
     // Draw meshes
-    for (const auto& mesh : s->model.meshes)
+    for (size_t mi = 0; mi < s->model.meshes.size(); mi++)
     {
+        const auto& mesh = s->model.meshes[mi];
         if (mesh.vertices.empty())
             continue;
 
@@ -1577,6 +2186,44 @@ static void RenderScene(HWND hwnd, PluginState* s)
         glEnable(GL_BLEND);
     }
 
+    // ---- Hover highlight overlay (green semi-transparent) ----
+    if (s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size())
+    {
+        const auto& hmesh = s->model.meshes[s->hoveredMeshIndex];
+        if (!hmesh.vertices.empty() && !hmesh.indices.empty() && !hmesh.isPolyline)
+        {
+            glDisable(GL_LIGHTING);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(-1.0f, -1.0f);
+            glDepthFunc(GL_LEQUAL);
+
+            // Semi-transparent green fill
+            glColor4f(0.0f, 1.0f, 0.0f, 0.25f);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), hmesh.vertices.data());
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()),
+                           GL_UNSIGNED_INT, hmesh.indices.data());
+            glDisableClientState(GL_VERTEX_ARRAY);
+
+            // Wireframe outline in darker green
+            glColor4f(0.0f, 0.78f, 0.0f, 0.7f);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            glLineWidth(2.0f);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), hmesh.vertices.data());
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()),
+                           GL_UNSIGNED_INT, hmesh.indices.data());
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glLineWidth(1.0f);
+
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            glDepthFunc(GL_LESS);
+            glEnable(GL_LIGHTING);
+            glPolygonMode(GL_FRONT_AND_BACK, s->wireframe ? GL_LINE : GL_FILL);
+        }
+    }
+
     glDisable(GL_LIGHTING);
     glDisable(GL_DEPTH_TEST);
 
@@ -1585,6 +2232,144 @@ static void RenderScene(HWND hwnd, PluginState* s)
     // Render status bar overlay if enabled
     if (s->showStatusBar)
         RenderStatusBar(hwnd, s);
+
+    // ---- GDI popup overlay for entity properties ----
+    if (overlayDC && s->showPopup && s->hoveredMeshIndex != SIZE_MAX &&
+        s->hoveredMeshIndex < s->model.meshes.size())
+    {
+        const auto& hmesh = s->model.meshes[s->hoveredMeshIndex];
+        const int popupW = 320;
+        const int lineH = 16;
+        const int pad = 8;
+
+        size_t triCount = hmesh.indices.size() / 3;
+        size_t vertCount = hmesh.vertices.size() / 6;
+        bool hasVCol = !hmesh.vertexColors.empty();
+
+        // Collect property lines to display
+        std::vector<std::wstring> lines;
+        {
+            std::array<wchar_t, 256> buf;
+            swprintf_s(buf.data(), buf.size(), L"%hs (#%u)",
+                       hmesh.elementType.c_str(), hmesh.expressID);
+            lines.push_back(buf.data());
+
+            if (hmesh.isPolyline)
+                swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu",
+                           vertCount, s->hoveredMeshIndex + 1, s->model.meshes.size());
+            else
+                swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu",
+                           triCount, vertCount, s->hoveredMeshIndex + 1, s->model.meshes.size());
+            lines.push_back(buf.data());
+
+            swprintf_s(buf.data(), buf.size(), L"Color: (%.2f, %.2f, %.2f, %.2f)%s",
+                       hmesh.color[0], hmesh.color[1], hmesh.color[2], hmesh.color[3],
+                       hasVCol ? L" + per-vertex" : L"");
+            lines.push_back(buf.data());
+
+            // IFC property sets
+            auto it = s->model.elementProperties.find(hmesh.expressID);
+            if (it != s->model.elementProperties.end() && !it->second.empty())
+            {
+                // Count total properties and limit what we display
+                size_t totalProps = 0;
+                for (const auto& pset : it->second)
+                    totalProps += pset.properties.size();
+                const size_t maxProperties = 80;
+                size_t shownProps = 0;
+                bool truncated = false;
+
+                lines.push_back(L"---");
+                for (const auto& pset : it->second)
+                {
+                    if (truncated) break;
+
+                    std::wstring psetName = Utf8ToWide(pset.name);
+                    swprintf_s(buf.data(), buf.size(), L"PSet: %s", psetName.c_str());
+                    lines.push_back(buf.data());
+
+                    for (const auto& prop : pset.properties)
+                    {
+                        if (shownProps >= maxProperties)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        shownProps++;
+
+                        std::wstring pname = Utf8ToWide(prop.name);
+                        std::wstring pval = Utf8ToWide(prop.value);
+                        std::wstring punit = Utf8ToWide(prop.unit);
+                        if (!punit.empty())
+                            swprintf_s(buf.data(), buf.size(), L"  %s: %s %s",
+                                       pname.c_str(), pval.c_str(), punit.c_str());
+                        else
+                            swprintf_s(buf.data(), buf.size(), L"  %s: %s",
+                                       pname.c_str(), pval.c_str());
+                        lines.push_back(buf.data());
+                    }
+                }
+
+                if (truncated)
+                {
+                    size_t remaining = totalProps - shownProps;
+                    swprintf_s(buf.data(), buf.size(), L"... and %zu more", remaining);
+                    lines.push_back(buf.data());
+                }
+            }
+        }
+
+        // Cap popup height and indicate clipping with a final "..." line
+        int maxH = s->height - 24;
+        if (maxH < 80) maxH = 80;
+        int maxVisibleLines = (maxH - 2 * pad) / lineH;
+        if (maxVisibleLines < 4) maxVisibleLines = 4;
+        bool heightClipped = (static_cast<int>(lines.size()) > maxVisibleLines);
+        if (heightClipped)
+        {
+            lines.resize(static_cast<size_t>(maxVisibleLines) - 1);
+            lines.push_back(L"...");
+        }
+
+        int popupH = pad * 2 + static_cast<int>(lines.size()) * lineH + 4;
+        if (popupH > maxH) popupH = maxH;
+
+        int px = s->cursorPos.x + 16;
+        int py = s->cursorPos.y + 16;
+        if (px + popupW > s->width)  px = s->cursorPos.x - popupW - 8;
+        if (py + popupH > s->height) py = s->cursorPos.y - popupH - 8;
+        if (px < 4) px = 4;
+        if (py < 4) py = 4;
+
+        RECT popupRect = {px, py, px + popupW, py + popupH};
+
+        HBRUSH bgBrush = CreateSolidBrush(s->darkMode ? RGB(35, 35, 45) : RGB(255, 255, 248));
+        HPEN borderPen = CreatePen(PS_SOLID, 1, s->darkMode ? RGB(80, 180, 80) : RGB(0, 140, 0));
+        HBRUSH oldBr = (HBRUSH)SelectObject(overlayDC, bgBrush);
+        HPEN oldPen = (HPEN)SelectObject(overlayDC, borderPen);
+        Rectangle(overlayDC, popupRect.left, popupRect.top, popupRect.right, popupRect.bottom);
+        SelectObject(overlayDC, oldBr);
+        SelectObject(overlayDC, oldPen);
+        DeleteObject(bgBrush);
+        DeleteObject(borderPen);
+
+        auto hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        auto oldFont = (HFONT)SelectObject(overlayDC, hFont);
+        SetBkMode(overlayDC, TRANSPARENT);
+        SetTextColor(overlayDC, s->darkMode ? RGB(220, 220, 220) : RGB(30, 30, 30));
+
+        RECT textRect = {px + pad, py + pad, px + popupW - pad, py + popupH - pad};
+        for (const auto& line : lines)
+        {
+            if (textRect.top + lineH > popupRect.bottom - pad)
+                break;
+            DrawTextW(overlayDC, line.c_str(), static_cast<int>(line.size()), &textRect,
+                      DT_TOP | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            textRect.top += lineH;
+        }
+
+        SelectObject(overlayDC, oldFont);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1655,6 +2440,91 @@ static void ResetCamera(PluginState* s)
     s->panY = 0.0f;
 }
 
+// Ray-AABB intersection (slab test). Returns true and sets tMin if the ray
+// intersects the AABB; otherwise returns false.
+static bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir,
+                              const glm::dvec3& bmin, const glm::dvec3& bmax,
+                              double& tMin)
+{
+    double tmin = -1e30, tmax = 1e30;
+    for (int i = 0; i < 3; i++)
+    {
+        double o = (i == 0) ? origin.x : (i == 1) ? origin.y : origin.z;
+        double d = (i == 0) ? dir.x : (i == 1) ? dir.y : dir.z;
+        double lo = (i == 0) ? bmin.x : (i == 1) ? bmin.y : bmin.z;
+        double hi = (i == 0) ? bmax.x : (i == 1) ? bmax.y : bmax.z;
+        if (std::abs(d) < 1e-12)
+        {
+            if (o < lo || o > hi)
+                return false;
+        }
+        else
+        {
+            double invD = 1.0 / d;
+            double t1 = (lo - o) * invD;
+            double t2 = (hi - o) * invD;
+            if (t1 > t2) std::swap(t1, t2);
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+    }
+    tMin = tmin;
+    return true;
+}
+
+// Hit-test all meshes against the screen-space cursor position.
+// Uses gluUnProject to construct a world-space ray, then tests each mesh AABB.
+// Returns the index of the closest hit mesh or SIZE_MAX if none.
+static size_t HitTest(PluginState* s, int screenX, int screenY)
+{
+    if (s->model.meshes.empty())
+        return SIZE_MAX;
+
+    wglMakeCurrent(s->hDC, s->hGLRC);
+
+    GLint viewport[4];
+    GLdouble proj[16], modelview[16];
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetDoublev(GL_PROJECTION_MATRIX, proj);
+    glGetDoublev(GL_MODELVIEW_MATRIX, modelview);
+
+    GLdouble winX = static_cast<GLdouble>(screenX);
+    GLdouble winY = static_cast<GLdouble>(viewport[3] - screenY); // flip Y
+
+    GLdouble nearX, nearY, nearZ, farX, farY, farZ;
+    gluUnProject(winX, winY, 0.0, modelview, proj, viewport, &nearX, &nearY, &nearZ);
+    gluUnProject(winX, winY, 1.0, modelview, proj, viewport, &farX, &farY, &farZ);
+
+    glm::dvec3 origin(nearX, nearY, nearZ);
+    glm::dvec3 dir = glm::dvec3(farX - nearX, farY - nearY, farZ - nearZ);
+    double dirLen = glm::length(dir);
+    if (dirLen < 1e-12)
+        return SIZE_MAX;
+    dir /= dirLen;
+
+    size_t bestIdx = SIZE_MAX;
+    double bestDist = 1e30;
+
+    for (size_t i = 0; i < s->model.meshes.size(); i++)
+    {
+        const auto& mesh = s->model.meshes[i];
+        if (mesh.vertices.empty())
+            continue;
+        double t;
+        if (RayAABBIntersect(origin, dir, mesh.bboxMin, mesh.bboxMax, t))
+        {
+            if (t > 0.0 && t < bestDist)
+            {
+                bestDist = t;
+                bestIdx = i;
+            }
+        }
+    }
+
+    return bestIdx;
+}
+
 /* ------------------------------------------------------------------ */
 /*  Window procedure                                                  */
 /* ------------------------------------------------------------------ */
@@ -1684,11 +2554,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_PAINT:
     {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
         if (s && s->loading)
         {
-            // Show "Loading..." text while background thread is working
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc;
             GetClientRect(hwnd, &rc);
             if (s->darkMode)
@@ -1708,13 +2577,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (s && s->hGLRC)
-            RenderScene(hwnd, s);
-        ValidateRect(hwnd, nullptr);
+            RenderScene(hwnd, s, hdc);
+        EndPaint(hwnd, &ps);
         return 0;
     }
 
     case WM_ERASEBKGND:
         return 1; // suppress flicker
+
+    case WM_MOUSELEAVE:
+        if (s && s->hoveredMeshIndex != SIZE_MAX)
+        {
+            s->hoveredMeshIndex = SIZE_MAX;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
 
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
@@ -1750,9 +2627,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_MOUSEMOVE:
     {
-        if (!s || !s->dragging) break;
+        if (!s) break;
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
+        s->cursorPos = {x, y};
+
+        // Request WM_MOUSELEAVE notification to clear hover on mouse exit
+        {
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+
+        // Hover detection when not dragging
+        if (!s->dragging && s->hGLRC)
+        {
+            size_t hit = HitTest(s, x, y);
+            if (hit != s->hoveredMeshIndex)
+            {
+                s->hoveredMeshIndex = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            else if (s->showPopup)
+            {
+                // Refresh popup position on mouse move
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+
+        if (!s->dragging) return 0;
+
         int dx = x - s->dragStart.x;
         int dy = y - s->dragStart.y;
 
@@ -1769,6 +2672,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             s->panX = s->dragPanX + dx * scale;
             s->panY = s->dragPanY - dy * scale;
         }
+        s->hoveredMeshIndex = SIZE_MAX; // hide hover while dragging
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -1815,6 +2719,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (wParam == 'G')
         {
             s->visMode = static_cast<uint8_t>((s->visMode + 1) % 4);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == 'B')
+        {
+            s->showPopup = !s->showPopup;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1870,7 +2780,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == 'B')
+        if (wParam == 'S')
         {
             s->showStatusBar = !s->showStatusBar;
             InvalidateRect(hwnd, nullptr, FALSE);
