@@ -1070,8 +1070,8 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     // --- Parse IFC property sets for hover popup ---
     try
     {
-        LoadIfcUnits(loader, model);
-        LoadIfcProperties(loader, model);
+        LoadIfcUnits(mainLoader, model);
+        LoadIfcProperties(mainLoader, model);
     }
     catch (const std::bad_alloc&) {}
     catch (...) {}
@@ -1177,7 +1177,9 @@ static void ComputeModelStatistics(PluginState* s)
 // Per-mesh sharp-edge + all-edge detection.
 // Boundary edges (count==1) are included as sharp — they cover both
 // mesh-perimeter edges and cross-mesh edges (e.g. cube faces).
-// No position quantization or global map needed.
+// Vertices at the same geometric position are welded first; IFC tessellators
+// often emit triangle soup (no shared vertex indices), so welding is required
+// to recognise shared edges and avoid drawing internal triangulation lines.
 static void ComputeSharpEdges(IFCModel& model)
 {
     constexpr double kSharpAngleDeg = 60.0;
@@ -1191,7 +1193,73 @@ static void ComputeSharpEdges(IFCModel& model)
         size_t vertCount = mesh.vertices.size() / 6;
         size_t triCount = mesh.indices.size() / 3;
 
-        struct EdgeInfo { glm::dvec3 normal{0,0,0}; uint32_t count = 0; bool sharp = false; };
+        // ---- Weld vertices that coincide within a tolerance ----
+        glm::dvec3 ext = mesh.bboxMax - mesh.bboxMin;
+        double meshSize = glm::length(ext);
+        if (meshSize <= 0.0)
+            meshSize = 1.0;
+        double weldTol = meshSize * 1e-6;
+        if (weldTol < 1e-12)
+            weldTol = 1e-12;
+
+        auto quantize = [&](double v) -> int64_t
+        {
+            return static_cast<int64_t>(std::llround(v / weldTol));
+        };
+
+        struct QuantPos
+        {
+            int64_t x, y, z;
+            bool operator==(const QuantPos& o) const noexcept
+            {
+                return x == o.x && y == o.y && z == o.z;
+            }
+        };
+
+        struct QuantPosHash
+        {
+            size_t operator()(const QuantPos& p) const noexcept
+            {
+                size_t h = static_cast<size_t>(p.x);
+                h ^= static_cast<size_t>(p.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                h ^= static_cast<size_t>(p.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+
+        std::vector<uint32_t> weldRemap(vertCount);
+        std::unordered_map<QuantPos, uint32_t, QuantPosHash> weldMap;
+        weldMap.reserve(vertCount);
+
+        for (size_t v = 0; v < vertCount; ++v)
+        {
+            QuantPos qp{
+                quantize(mesh.vertices[v * 6 + 0]),
+                quantize(mesh.vertices[v * 6 + 1]),
+                quantize(mesh.vertices[v * 6 + 2])
+            };
+            auto it = weldMap.find(qp);
+            if (it == weldMap.end())
+            {
+                uint32_t idx = static_cast<uint32_t>(weldMap.size());
+                weldMap.emplace(qp, idx);
+                weldRemap[v] = idx;
+            }
+            else
+            {
+                weldRemap[v] = it->second;
+            }
+        }
+
+        // ---- Detect sharp edges using welded vertex indices ----
+        struct EdgeInfo
+        {
+            glm::dvec3 normal{0, 0, 0};
+            uint32_t count = 0;
+            bool sharp = false;
+            uint32_t origA = 0;
+            uint32_t origB = 0;
+        };
         std::unordered_map<uint64_t, EdgeInfo> edgeMap;
         edgeMap.reserve(triCount * 2);
 
@@ -1203,19 +1271,27 @@ static void ComputeSharpEdges(IFCModel& model)
             if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
                 continue;
 
+            uint32_t w0 = weldRemap[i0];
+            uint32_t w1 = weldRemap[i1];
+            uint32_t w2 = weldRemap[i2];
+            if (w0 == w1 || w1 == w2 || w2 == w0)
+                continue; // degenerate after welding
+
             glm::dvec3 p0(mesh.vertices[i0 * 6 + 0], mesh.vertices[i0 * 6 + 1], mesh.vertices[i0 * 6 + 2]);
             glm::dvec3 p1(mesh.vertices[i1 * 6 + 0], mesh.vertices[i1 * 6 + 1], mesh.vertices[i1 * 6 + 2]);
             glm::dvec3 p2(mesh.vertices[i2 * 6 + 0], mesh.vertices[i2 * 6 + 1], mesh.vertices[i2 * 6 + 2]);
             glm::dvec3 fn = glm::cross(p1 - p0, p2 - p0);
 
-            auto addEdge = [&](uint32_t a, uint32_t b)
+            auto addEdge = [&](uint32_t origA, uint32_t origB, uint32_t weldA, uint32_t weldB)
             {
-                uint64_t key = (static_cast<uint64_t>(std::min(a, b)) << 32)
-                             | static_cast<uint64_t>(std::max(a, b));
+                uint64_t key = (static_cast<uint64_t>(std::min(weldA, weldB)) << 32)
+                             | static_cast<uint64_t>(std::max(weldA, weldB));
                 auto& e = edgeMap[key];
                 if (e.count == 0)
                 {
                     e.normal = fn;
+                    e.origA = origA;
+                    e.origB = origB;
                 }
                 else
                 {
@@ -1231,9 +1307,9 @@ static void ComputeSharpEdges(IFCModel& model)
                 }
                 e.count++;
             };
-            addEdge(i0, i1);
-            addEdge(i1, i2);
-            addEdge(i2, i0);
+            addEdge(i0, i1, w0, w1);
+            addEdge(i1, i2, w1, w2);
+            addEdge(i2, i0, w2, w0);
         }
 
         mesh.edgeIndices.clear();
@@ -1244,8 +1320,8 @@ static void ComputeSharpEdges(IFCModel& model)
         for (const auto& kv : edgeMap)
         {
             const auto& e = kv.second;
-            uint32_t a = static_cast<uint32_t>(kv.first >> 32);
-            uint32_t b = static_cast<uint32_t>(kv.first & 0xffffffffu);
+            uint32_t a = e.origA;
+            uint32_t b = e.origB;
 
             // All deduplicated edges go to allEdgeIndices (visMode 3).
             mesh.allEdgeIndices.push_back(a);
@@ -1337,10 +1413,18 @@ static void RenderStatusBar(HWND hwnd, PluginState* s)
 
     wchar_t buf[256];
 
-    // Left side: Elements, Vertices, Triangles
+    const wchar_t* modeStr = L"Faces";
+    switch (s->visMode)
+    {
+        case 1: modeStr = L"Faces+Sharp"; break;
+        case 2: modeStr = L"Wireframe"; break;
+        case 3: modeStr = L"Faces+All"; break;
+    }
+
+    // Left side: View mode, Elements, Vertices, Triangles
     RECT leftRect = {8, sbTop, s->width / 2, s->height};
-    int len = swprintf_s(buf, L"Elements: %u  |  Vertices: %u  |  Triangles: %u",
-        s->elementCount, s->vertexCount, s->triangleCount);
+    int len = swprintf_s(buf, L"%s  |  Elements: %u  |  Vertices: %u  |  Triangles: %u",
+        modeStr, s->elementCount, s->vertexCount, s->triangleCount);
     DrawTextW(hdc, buf, -1, &leftRect,
         DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -1574,7 +1658,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
             glDisable(GL_POLYGON_OFFSET_FILL);
             glDepthFunc(GL_LESS);
             glEnable(GL_LIGHTING);
-            glPolygonMode(GL_FRONT_AND_BACK, s->wireframe ? GL_LINE : GL_FILL);
+            glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
         }
     }
 
