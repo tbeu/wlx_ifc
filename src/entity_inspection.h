@@ -1,0 +1,32 @@
+#pragma once
+
+#include "ifc_model.h"
+
+#include <windows.h>
+#include <GL/gl.h>
+
+#include <cstddef>
+#include <glm/glm.hpp>
+
+namespace wlx_ifc
+{
+
+// Ray-AABB intersection (slab test). Returns true and sets tMin if the ray
+// intersects the AABB; otherwise returns false.
+bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir,
+                      const glm::dvec3& bmin, const glm::dvec3& bmax,
+                      double& tMin);
+
+// Hit-test all meshes against the screen-space cursor position.
+// Uses gluUnProject to construct a world-space ray, then tests each mesh AABB.
+// Returns the index of the closest hit mesh or SIZE_MAX if none.
+size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY,
+               int width, int height);
+
+// Render the entity property popup overlay at the cursor position.
+// Returns true if anything was drawn.
+bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
+                       size_t meshIndex, bool darkMode, const POINT& cursorPos,
+                       int width, int height);
+
+} // namespace wlx_ifc

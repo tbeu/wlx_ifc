@@ -41,7 +41,7 @@ DATA;
 #16 = IFCSIUNIT(*, .MASSUNIT., $, .GRAM.);
 #17 = IFCSIUNIT(*, .TIMEUNIT., $, .SECOND.);
 #18 = IFCSIUNIT(*, .THERMODYNAMICTEMPERATUREUNIT., $, .DEGREE_CELSIUS.);
-#19 = IFCSIUNIT(*, .LUMINOUSINTENSITYUNIT., $, .LUMEN.);
+#19 = IFCSIUNIT(*, .LUMINOUSINTENSITYUNIT., $, .CANDELA.);
 #20 = IFCGEOMETRICREPRESENTATIONCONTEXT($, 'Model', 3, 1.E-5, #21, #23);
 /* no rotation - z and x axes set to '$' are therefore identical to "world coordinate system" -- */
 #21 = IFCAXIS2PLACEMENT3D(#22, $, $);

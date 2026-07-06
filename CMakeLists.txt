@@ -69,8 +69,13 @@ add_library(wlx_ifc SHARED
     src/dllmain.cpp
     src/wlx_ifc.cpp
     src/ifc_shared.cpp
+    src/ifc_property.cpp
+    src/entity_inspection.cpp
     src/wlx_ifc.rc
     src/ifc_shared.h
+    src/ifc_model.h
+    src/ifc_property.h
+    src/entity_inspection.h
     src/listplug.h
     src/resource.h
 )
