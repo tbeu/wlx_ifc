@@ -1,0 +1,16 @@
+---
+Checks:            '-*,clang-analyzer-*,bugprone-*,-bugprone-empty-catch,-bugprone-easily-swappable-parameters,-bugprone-implicit-widening-of-multiplication-result,modernize-*,-modernize-use-trailing-return-type,-modernize-avoid-c-style-cast,misc-*,-misc-include-cleaner,-misc-header-include-cycle,-misc-const-correctness,-misc-non-private-member-variables-in-classes,performance-*,readability-*,-readability-implicit-bool-conversion,-readability-qualified-auto,-readability-uppercase-literal-suffix,-readability-magic-numbers,-readability-named-parameter,-readability-math-missing-parentheses,-readability-static-accessed-through-instance,-readability-inconsistent-ifelse-braces,readability-function-cognitive-complexity'
+WarningsAsErrors:  'clang-analyzer-*,bugprone-*'
+HeaderFilterRegex: 'src/.*\.(h|hpp)$'
+FormatStyle:       'file'
+CheckOptions:
+  readability-const-return-type.TransformValues: 'Remove'
+  readability-container-size-empty.Values: 'WhenComparing'
+  readability-function-cognitive-complexity.Threshold: '25'
+  readability-function-size.LineThreshold: '100'
+  readability-identifier-length.MinimumVariableNameLength: '2'
+  readability-identifier-length.MinimumParameterNameLength: '2'
+  readability-identifier-length.IgnoredVariableNames: '^[a-zA-Z]$'
+  readability-identifier-length.IgnoredParameterNames: '^[a-zA-Z]$'
+  readability-braces-around-statements.ShortStatementLines: '2'
+...

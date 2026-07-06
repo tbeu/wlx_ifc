@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- cppcheck project file for wlx_ifc -->
+<project version="1">
+  <builddir>build/cppcheck</builddir>
+  <platform>win64</platform>
+  <standard>c++17</standard>
+
+  <!-- Include paths -->
+  <paths>
+    <dir name="src"/>
+    <dir name="."/>
+  </paths>
+
+  <!--
+    External include paths for dependencies are not listed here because they
+    depend on the build tree.  Use the CMake target instead:
+      cmake --build build --target cppcheck
+  -->
+
+  <!-- Defines for MSVC/Windows build -->
+  <defines>
+    <define>WIN32</define>
+    <define>_WINDOWS</define>
+    <define>NOMINMAX</define>
+    <define>_WIN32_WINNT=0x0A00</define>
+    <define>UNICODE</define>
+    <define>_UNICODE</define>
+    <define>_CRT_SECURE_NO_WARNINGS</define>
+    <define>_USE_MATH_DEFINES</define>
+  </defines>
+
+  <!-- Suppressions -->
+  <suppressions>
+    <suppression>
+      <id>missingIncludeSystem</id>
+    </suppression>
+    <suppression>
+      <id>unmatchedSuppression</id>
+    </suppression>
+    <suppression>
+      <id>usingNamespace</id>
+    </suppression>
+    <suppression>
+      <id>cstyleCast</id>
+    </suppression>
+    <suppression>
+      <id>constParameterCallback</id>
+    </suppression>
+    <suppression>
+      <id>shadowVariable</id>
+    </suppression>
+    <suppression>
+      <id>noexceptDetection</id>
+    </suppression>
+    <suppression>
+      <id>constParameter</id>
+    </suppression>
+    <suppression>
+      <id>constVariable</id>
+    </suppression>
+    <suppression>
+      <id>uninitMember</id>
+    </suppression>
+  </suppressions>
+</project>

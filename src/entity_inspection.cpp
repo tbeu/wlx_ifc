@@ -5,57 +5,52 @@
 #include <GL/gl.h>
 #include <GL/glu.h>
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
 
+#include <gsl/gsl>
 #include <glm/glm.hpp>
 
-namespace wlx_ifc
-{
+namespace wlx_ifc {
 
 // Convert a UTF-8 encoded std::string to a Windows wide string.
-static std::wstring Utf8ToWide(const std::string& utf8)
-{
+static std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty())
         return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
-                                  static_cast<int>(utf8.size()), nullptr, 0);
+    int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
     if (len <= 0)
         return {};
     std::wstring wide(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
-                        static_cast<int>(utf8.size()), wide.data(), len);
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
     return wide;
 }
 
 // Ray-AABB intersection (slab test). Returns true and sets tMin if the ray
 // intersects the AABB; otherwise returns false.
-bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir,
-                      const glm::dvec3& bmin, const glm::dvec3& bmax,
-                      double& tMin)
-{
-    double tmin = -1e30, tmax = 1e30;
-    for (int i = 0; i < 3; i++)
-    {
+bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir, const glm::dvec3& bmin, const glm::dvec3& bmax,
+                      double& tMin) {
+    double tmin = -1e30;
+    double tmax = 1e30;
+    for (int i = 0; i < 3; i++) {
         double o = (i == 0) ? origin.x : (i == 1) ? origin.y : origin.z;
         double d = (i == 0) ? dir.x : (i == 1) ? dir.y : dir.z;
         double lo = (i == 0) ? bmin.x : (i == 1) ? bmin.y : bmin.z;
         double hi = (i == 0) ? bmax.x : (i == 1) ? bmax.y : bmax.z;
-        if (std::abs(d) < 1e-12)
-        {
+        if (std::abs(d) < 1e-12) {
             if (o < lo || o > hi)
                 return false;
-        }
-        else
-        {
+        } else {
             double invD = 1.0 / d;
             double t1 = (lo - o) * invD;
             double t2 = (hi - o) * invD;
-            if (t1 > t2) std::swap(t1, t2);
-            if (t1 > tmin) tmin = t1;
-            if (t2 < tmax) tmax = t2;
-            if (tmin > tmax) return false;
+            if (t1 > t2)
+                std::swap(t1, t2);
+            tmin = std::max(t1, tmin);
+            tmax = std::min(t2, tmax);
+            if (tmin > tmax)
+                return false;
         }
     }
     tMin = tmin;
@@ -65,24 +60,29 @@ bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir,
 // Hit-test all meshes against the screen-space cursor position.
 // Uses gluUnProject to construct a world-space ray, then tests each mesh AABB.
 // Returns the index of the closest hit mesh or SIZE_MAX if none.
-size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY,
-               int width, int height)
-{
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY, [[maybe_unused]] int width, [[maybe_unused]] int height) {
     if (model.meshes.empty())
         return SIZE_MAX;
 
     wglMakeCurrent(hDC, hGLRC);
 
     GLint viewport[4];
-    GLdouble proj[16], modelview[16];
+    GLdouble proj[16];
+    GLdouble modelview[16];
     glGetIntegerv(GL_VIEWPORT, viewport);
     glGetDoublev(GL_PROJECTION_MATRIX, proj);
     glGetDoublev(GL_MODELVIEW_MATRIX, modelview);
 
-    GLdouble winX = static_cast<GLdouble>(screenX);
-    GLdouble winY = static_cast<GLdouble>(viewport[3] - screenY); // flip Y
+    auto winX = static_cast<GLdouble>(screenX);
+    auto winY = static_cast<GLdouble>(viewport[3] - screenY); // flip Y
 
-    GLdouble nearX, nearY, nearZ, farX, farY, farZ;
+    GLdouble nearX;
+    GLdouble nearY;
+    GLdouble nearZ;
+    GLdouble farX;
+    GLdouble farY;
+    GLdouble farZ;
     gluUnProject(winX, winY, 0.0, modelview, proj, viewport, &nearX, &nearY, &nearZ);
     gluUnProject(winX, winY, 1.0, modelview, proj, viewport, &farX, &farY, &farZ);
 
@@ -96,16 +96,13 @@ size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY,
     size_t bestIdx = SIZE_MAX;
     double bestDist = 1e30;
 
-    for (size_t i = 0; i < model.meshes.size(); i++)
-    {
+    for (size_t i = 0; i < model.meshes.size(); i++) {
         const auto& mesh = model.meshes[i];
         if (mesh.vertices.empty())
             continue;
         double t;
-        if (RayAABBIntersect(origin, dir, mesh.bboxMin, mesh.bboxMax, t))
-        {
-            if (t > 0.0 && t < bestDist)
-            {
+        if (RayAABBIntersect(origin, dir, mesh.bboxMin, mesh.bboxMax, t)) {
+            if (t > 0.0 && t < bestDist) {
                 bestDist = t;
                 bestIdx = i;
             }
@@ -117,10 +114,9 @@ size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY,
 
 // Render the entity property popup overlay at the cursor position.
 // Returns true if anything was drawn.
-bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
-                       size_t meshIndex, bool darkMode, const POINT& cursorPos,
-                       int width, int height)
-{
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex, bool darkMode,
+                       const POINT& cursorPos, int width, int height) {
     if (!hdc)
         return false;
 
@@ -136,48 +132,46 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
     std::vector<std::wstring> lines;
     {
         std::array<wchar_t, 256> buf;
-        swprintf_s(buf.data(), buf.size(), L"%hs (#%u)",
-                   mesh.elementType.c_str(), mesh.expressID);
-        lines.push_back(buf.data());
+        swprintf_s(buf.data(), buf.size(), L"%hs (#%u)", mesh.elementType.c_str(), mesh.expressID);
+        lines.emplace_back(buf.data());
 
-        if (mesh.isPolyline)
-            swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu",
+        if (mesh.isPolyline) {
+            swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu", vertCount,
+                       meshIndex + 1, model.meshes.size());
+        } else {
+            swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu", triCount,
                        vertCount, meshIndex + 1, model.meshes.size());
-        else
-            swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu",
-                       triCount, vertCount, meshIndex + 1, model.meshes.size());
-        lines.push_back(buf.data());
+        }
+        lines.emplace_back(buf.data());
 
-        swprintf_s(buf.data(), buf.size(), L"Color: (%.2f, %.2f, %.2f, %.2f)%s",
-                   mesh.color[0], mesh.color[1], mesh.color[2], mesh.color[3],
-                   hasVCol ? L" + per-vertex" : L"");
-        lines.push_back(buf.data());
+        swprintf_s(buf.data(), buf.size(), L"Color: (%.2f, %.2f, %.2f, %.2f)%s", mesh.color[0], mesh.color[1],
+                   mesh.color[2], mesh.color[3], hasVCol ? L" + per-vertex" : L"");
+        lines.emplace_back(buf.data());
 
         // IFC property sets
         auto it = model.elementProperties.find(mesh.expressID);
-        if (it != model.elementProperties.end() && !it->second.empty())
-        {
+        if (it != model.elementProperties.end() && !it->second.empty()) {
             // Count total properties and limit what we display
             size_t totalProps = 0;
-            for (const auto& pset : it->second)
+            for (const auto& pset : it->second) {
+                // cppcheck-suppress useStlAlgorithm
                 totalProps += pset.properties.size();
+            }
             const size_t maxProperties = 80;
             size_t shownProps = 0;
             bool truncated = false;
 
-            lines.push_back(L"---");
-            for (const auto& pset : it->second)
-            {
-                if (truncated) break;
+            lines.emplace_back(L"---");
+            for (const auto& pset : it->second) {
+                if (truncated)
+                    break;
 
                 std::wstring psetName = Utf8ToWide(pset.name);
                 swprintf_s(buf.data(), buf.size(), L"PSet: %s", psetName.c_str());
-                lines.push_back(buf.data());
+                lines.emplace_back(buf.data());
 
-                for (const auto& prop : pset.properties)
-                {
-                    if (shownProps >= maxProperties)
-                    {
+                for (const auto& prop : pset.properties) {
+                    if (shownProps >= maxProperties) {
                         truncated = true;
                         break;
                     }
@@ -186,67 +180,68 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
                     std::wstring pname = Utf8ToWide(prop.name);
                     std::wstring pval = Utf8ToWide(prop.value);
                     std::wstring punit = Utf8ToWide(prop.unit);
-                    if (!punit.empty())
-                        swprintf_s(buf.data(), buf.size(), L"  %s: %s %s",
-                                   pname.c_str(), pval.c_str(), punit.c_str());
-                    else
-                        swprintf_s(buf.data(), buf.size(), L"  %s: %s",
-                                   pname.c_str(), pval.c_str());
-                    lines.push_back(buf.data());
+                    if (!punit.empty()) {
+                        swprintf_s(buf.data(), buf.size(), L"  %s: %s %s", pname.c_str(), pval.c_str(), punit.c_str());
+                    } else {
+                        swprintf_s(buf.data(), buf.size(), L"  %s: %s", pname.c_str(), pval.c_str());
+                    }
+                    lines.emplace_back(buf.data());
                 }
             }
 
-            if (truncated)
-            {
+            if (truncated) {
                 size_t remaining = totalProps - shownProps;
                 swprintf_s(buf.data(), buf.size(), L"... and %zu more", remaining);
-                lines.push_back(buf.data());
+                lines.emplace_back(buf.data());
             }
         }
     }
 
     // Cap popup height and indicate clipping with a final "..." line
     int maxH = height - 24;
-    if (maxH < 80) maxH = 80;
+    maxH = std::max(maxH, 80);
     int maxVisibleLines = (maxH - 2 * pad) / lineH;
-    if (maxVisibleLines < 4) maxVisibleLines = 4;
+    maxVisibleLines = std::max(maxVisibleLines, 4);
     bool heightClipped = (static_cast<int>(lines.size()) > maxVisibleLines);
-    if (heightClipped)
-    {
+    if (heightClipped) {
         lines.resize(static_cast<size_t>(maxVisibleLines) - 1);
-        lines.push_back(L"...");
+        lines.emplace_back(L"...");
     }
 
     int popupH = pad * 2 + static_cast<int>(lines.size()) * lineH + 4;
-    if (popupH > maxH) popupH = maxH;
+    popupH = std::min(popupH, maxH);
 
     int px = cursorPos.x + 16;
     int py = cursorPos.y + 16;
-    if (px + popupW > width)  px = cursorPos.x - popupW - 8;
-    if (py + popupH > height) py = cursorPos.y - popupH - 8;
-    if (px < 4) px = 4;
-    if (py < 4) py = 4;
+    if (px + popupW > width)
+        px = cursorPos.x - popupW - 8;
+    if (py + popupH > height)
+        py = cursorPos.y - popupH - 8;
+    px = std::max(px, 4);
+    py = std::max(py, 4);
 
     RECT popupRect = {px, py, px + popupW, py + popupH};
 
     HBRUSH bgBrush = CreateSolidBrush(darkMode ? RGB(35, 35, 45) : RGB(255, 255, 248));
     HPEN borderPen = CreatePen(PS_SOLID, 1, darkMode ? RGB(80, 180, 80) : RGB(0, 140, 0));
-    HBRUSH oldBr = (HBRUSH)SelectObject(hdc, bgBrush);
+    auto oldBr = (HBRUSH)SelectObject(hdc, bgBrush);
     HPEN oldPen = (HPEN)SelectObject(hdc, borderPen);
+    auto restoreGdi = gsl::finally([&]() {
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPen);
+        DeleteObject(bgBrush);
+        DeleteObject(borderPen);
+    });
     Rectangle(hdc, popupRect.left, popupRect.top, popupRect.right, popupRect.bottom);
-    SelectObject(hdc, oldBr);
-    SelectObject(hdc, oldPen);
-    DeleteObject(bgBrush);
-    DeleteObject(borderPen);
 
     auto hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
     auto oldFont = (HFONT)SelectObject(hdc, hFont);
+    auto restoreFont = gsl::finally([&]() { SelectObject(hdc, oldFont); });
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, darkMode ? RGB(220, 220, 220) : RGB(30, 30, 30));
 
     RECT textRect = {px + pad, py + pad, px + popupW - pad, py + popupH - pad};
-    for (const auto& line : lines)
-    {
+    for (const auto& line : lines) {
         if (textRect.top + lineH > popupRect.bottom - pad)
             break;
         DrawTextW(hdc, line.c_str(), static_cast<int>(line.size()), &textRect,
@@ -254,7 +249,6 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
         textRect.top += lineH;
     }
 
-    SelectObject(hdc, oldFont);
     return true;
 }
 

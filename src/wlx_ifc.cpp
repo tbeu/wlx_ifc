@@ -10,14 +10,13 @@
 #include <GL/glu.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <functional>
-#include <process.h>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -41,6 +40,8 @@
 #include "geometry/IfcGeometryProcessor.h"
 #include "geometry/representation/geometry.h"
 #include "geometry/representation/IfcGeometry.h"
+
+#include <gsl/gsl>
 
 #include "listplug.h"
 
@@ -73,71 +74,70 @@ static std::thread g_previewThread; // serialises preview loads — see ListGetP
 
 // Decode image bytes (PNG, JPEG, etc.) into a 32-bit RGBA pixel buffer.
 // Returns true on success; outWidth/outHeight are set, outPixels is filled.
-static bool DecodeImageToRGBA(const void* data, size_t dataLen,
-                              std::vector<uint8_t>& outPixels,
-                              UINT& outWidth, UINT& outHeight)
-{
+static bool DecodeImageToRGBA(const void* data, size_t dataLen, std::vector<uint8_t>& outPixels, UINT& outWidth,
+                              UINT& outHeight) {
     IWICImagingFactory* factory = nullptr;
     IWICStream* stream = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
     IWICFormatConverter* converter = nullptr;
-    bool ok = false;
 
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                 CLSCTX_INPROC_SERVER,
-                                 IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) goto cleanup;
+    auto cleanup = gsl::finally([&]() {
+        if (converter)
+            converter->Release();
+        if (frame)
+            frame->Release();
+        if (decoder)
+            decoder->Release();
+        if (stream)
+            stream->Release();
+        if (factory)
+            factory->Release();
+    });
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr))
+        return false;
 
     hr = factory->CreateStream(&stream);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr))
+        return false;
 
-    hr = stream->InitializeFromMemory(
-        const_cast<BYTE*>(static_cast<const BYTE*>(data)),
-        static_cast<DWORD>(dataLen));
-    if (FAILED(hr)) goto cleanup;
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(static_cast<const BYTE*>(data)), static_cast<DWORD>(dataLen));
+    if (FAILED(hr))
+        return false;
 
-    hr = factory->CreateDecoderFromStream(stream, nullptr,
-                                          WICDecodeMetadataCacheOnDemand, &decoder);
-    if (FAILED(hr)) goto cleanup;
+    hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr))
+        return false;
 
     hr = decoder->GetFrame(0, &frame);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr))
+        return false;
 
     hr = factory->CreateFormatConverter(&converter);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr))
+        return false;
 
-    hr = converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
-                               WICBitmapDitherTypeNone, nullptr, 0.0,
+    hr = converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
                                WICBitmapPaletteTypeCustom);
-    if (FAILED(hr)) goto cleanup;
+    if (FAILED(hr))
+        return false;
 
     converter->GetSize(&outWidth, &outHeight);
     outPixels.resize(outWidth * outHeight * 4);
-    hr = converter->CopyPixels(nullptr, outWidth * 4,
-                               static_cast<UINT>(outPixels.size()),
-                               outPixels.data());
-    ok = SUCCEEDED(hr);
-
-cleanup:
-    if (converter) converter->Release();
-    if (frame)     frame->Release();
-    if (decoder)   decoder->Release();
-    if (stream)    stream->Release();
-    if (factory)   factory->Release();
-    return ok;
+    hr = converter->CopyPixels(nullptr, outWidth * 4, static_cast<UINT>(outPixels.size()), outPixels.data());
+    return SUCCEEDED(hr);
 }
 
 // Decode a hex-encoded binary string (as found in IFCBLOBTEXTURE raster data)
 // into raw bytes.
-static std::vector<uint8_t> HexDecode(const std::string& hex)
-{
+static std::vector<uint8_t> HexDecode(std::string_view hex) {
     std::vector<uint8_t> bytes;
     bytes.reserve(hex.size() / 2);
-    for (size_t i = 0; i + 1 < hex.size(); i += 2)
-    {
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
         unsigned int val = 0;
-        char buf[3] = { hex[i], hex[i + 1], '\0' };
+        char buf[3] = {hex[i], hex[i + 1], '\0'};
         if (sscanf_s(buf, "%02x", &val) == 1)
             bytes.push_back(static_cast<uint8_t>(val));
     }
@@ -148,13 +148,12 @@ static std::vector<uint8_t> HexDecode(const std::string& hex)
 /*  Texture info parsed from IFC                                      */
 /* ------------------------------------------------------------------ */
 
-struct TexMapInfo
-{
-    uint32_t faceSetID = 0;           // the IFCTRIANGULATEDFACESET expressID
-    std::vector<float> uvList;        // flat list of UV coords from IFCTEXTUREVERTEXLIST (u0,v0,u1,v1,...)
-    std::vector<uint32_t> uvIndices;  // flat list of UV indices per triangle (3 per tri, 1-based)
-    std::vector<uint8_t> imageData;   // decoded image bytes (PNG/JPEG raw file data)
-    std::wstring imageURL;            // external image path (for IFCIMAGETEXTURE)
+struct TexMapInfo {
+    uint32_t faceSetID = 0;          // the IFCTRIANGULATEDFACESET expressID
+    std::vector<float> uvList;       // flat list of UV coords from IFCTEXTUREVERTEXLIST (u0,v0,u1,v1,...)
+    std::vector<uint32_t> uvIndices; // flat list of UV indices per triangle (3 per tri, 1-based)
+    std::vector<uint8_t> imageData;  // decoded image bytes (PNG/JPEG raw file data)
+    std::wstring imageURL;           // external image path (for IFCIMAGETEXTURE)
     // Pre-decoded RGBA pixels (for IFCPIXELTEXTURE — bypasses WIC)
     std::vector<uint8_t> rgbaPixels;
     uint32_t pixelW = 0, pixelH = 0;
@@ -162,42 +161,47 @@ struct TexMapInfo
 
 // Extract the double-quoted binary hex value from a raw IFC entity line.
 // STEP Part 21 binary encoding: "<padding-indicator><hex-chars>"
-static std::string ExtractBlobHex(const std::string& content, uint32_t expressID)
-{
+static std::string ExtractBlobHex(std::string_view content, uint32_t expressID) {
     // Search for #<id>=IFCBLOBTEXTURE(...,"<hex>");
     std::string tag = "#" + std::to_string(expressID) + "=";
     auto pos = content.find(tag);
-    if (pos == std::string::npos) return {};
+    if (pos == std::string::npos)
+        return {};
     // Find the last double-quote-delimited value in this entity line
     auto lineEnd = content.find(';', pos);
-    if (lineEnd == std::string::npos) lineEnd = content.size();
+    if (lineEnd == std::string::npos)
+        lineEnd = content.size();
     // Find the last '"..."' pair before the semicolon
     auto lastDQ = content.rfind('"', lineEnd);
-    if (lastDQ == std::string::npos || lastDQ <= pos) return {};
+    if (lastDQ == std::string::npos || lastDQ <= pos)
+        return {};
     auto openDQ = content.rfind('"', lastDQ - 1);
-    if (openDQ == std::string::npos || openDQ <= pos) return {};
-    std::string hex = content.substr(openDQ + 1, lastDQ - openDQ - 1);
+    if (openDQ == std::string::npos || openDQ <= pos)
+        return {};
+    std::string hex(content.substr(openDQ + 1, lastDQ - openDQ - 1));
     // First char is the STEP binary padding indicator — skip it
-    if (!hex.empty()) hex = hex.substr(1);
+    if (!hex.empty())
+        hex = hex.substr(1);
     return hex;
 }
 
 // Extract IFCPIXELTEXTURE pixel data directly from raw IFC content.
 // Returns true and fills rgbaPixels/w/h on success.
-static bool ExtractPixelTexture(const std::string& content, uint32_t expressID,
-                                std::vector<uint8_t>& rgbaPixels,
-                                uint32_t& outW, uint32_t& outH)
-{
+static bool ExtractPixelTexture(std::string_view content, uint32_t expressID, std::vector<uint8_t>& rgbaPixels,
+                                uint32_t& outW, uint32_t& outH) {
     std::string tag = "#" + std::to_string(expressID) + "=";
     auto pos = content.find(tag);
-    if (pos == std::string::npos) return false;
+    if (pos == std::string::npos)
+        return false;
 
     auto lineEnd = content.find(';', pos);
-    if (lineEnd == std::string::npos) lineEnd = content.size();
+    if (lineEnd == std::string::npos)
+        lineEnd = content.size();
 
     // Find "IFCPIXELTEXTURE(" and skip to the arguments
     auto parenPos = content.find('(', pos);
-    if (parenPos == std::string::npos || parenPos >= lineEnd) return false;
+    if (parenPos == std::string::npos || parenPos >= lineEnd)
+        return false;
 
     // Arguments: RepeatS, RepeatT, Mode, TextureTransform, Parameter, Width, Height, ColourComponents, (Pixel...)
     // We need to skip the first 5 args (comma-separated), then read Width, Height, ColourComponents
@@ -205,61 +209,83 @@ static bool ExtractPixelTexture(const std::string& content, uint32_t expressID,
     int commaCount = 0;
     int parenDepth = 0;
     // Skip first 5 arguments
-    while (cur < lineEnd && commaCount < 5)
-    {
+    while (cur < lineEnd && commaCount < 5) {
         char c = content[cur];
-        if (c == '(' ) parenDepth++;
-        else if (c == ')') parenDepth--;
-        else if (c == ',' && parenDepth == 0) commaCount++;
+        if (c == '(') {
+            parenDepth++;
+        } else if (c == ')') {
+            parenDepth--;
+        } else if (c == ',' && parenDepth == 0) {
+            commaCount++;
+        }
         cur++;
     }
 
     // Parse Width
-    uint32_t w = 0, h = 0, colComp = 0;
-    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t colComp = 0;
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n'))
+        cur++;
     while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
         w = w * 10 + (content[cur++] - '0');
     // Skip comma
-    while (cur < lineEnd && content[cur] != ',') cur++;
+    while (cur < lineEnd && content[cur] != ',')
+        cur++;
     cur++; // skip ','
 
     // Parse Height
-    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n'))
+        cur++;
     while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
         h = h * 10 + (content[cur++] - '0');
-    while (cur < lineEnd && content[cur] != ',') cur++;
+    while (cur < lineEnd && content[cur] != ',')
+        cur++;
     cur++;
 
     // Parse ColourComponents
-    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n')) cur++;
+    while (cur < lineEnd && (content[cur] == ' ' || content[cur] == '\r' || content[cur] == '\n'))
+        cur++;
     while (cur < lineEnd && content[cur] >= '0' && content[cur] <= '9')
         colComp = colComp * 10 + (content[cur++] - '0');
 
-    if (w == 0 || h == 0 || colComp == 0 || colComp > 4) return false;
+    if (w == 0 || h == 0 || colComp == 0 || colComp > 4)
+        return false;
 
     // Now extract all double-quoted binary values from the pixel list
     rgbaPixels.clear();
     rgbaPixels.reserve(w * h * 4);
-    while (cur < lineEnd)
-    {
+    while (cur < lineEnd) {
         auto dq1 = content.find('"', cur);
-        if (dq1 == std::string::npos || dq1 >= lineEnd) break;
+        if (dq1 == std::string::npos || dq1 >= lineEnd)
+            break;
         auto dq2 = content.find('"', dq1 + 1);
-        if (dq2 == std::string::npos || dq2 >= lineEnd) break;
+        if (dq2 == std::string::npos || dq2 >= lineEnd)
+            break;
 
         // Extract hex between quotes, skip first char (padding indicator)
-        std::string pixHex = content.substr(dq1 + 2, dq2 - dq1 - 2); // +2 skips '"' and padding char
+        std::string pixHex(content.substr(dq1 + 2, dq2 - dq1 - 2)); // +2 skips '"' and padding char
         auto bytes = HexDecode(pixHex);
 
-        uint8_t r = 0, g = 0, b = 0, a = 255;
-        if (colComp == 1 && bytes.size() >= 1)
+        uint8_t r = 0;
+        uint8_t g = 0;
+        uint8_t b = 0;
+        uint8_t a = 255;
+        if (colComp == 1 && !bytes.empty()) {
             r = g = b = bytes[0];
-        else if (colComp == 2 && bytes.size() >= 2)
-            { r = g = b = bytes[0]; a = bytes[1]; }
-        else if (colComp == 3 && bytes.size() >= 3)
-            { r = bytes[0]; g = bytes[1]; b = bytes[2]; }
-        else if (colComp == 4 && bytes.size() >= 4)
-            { r = bytes[0]; g = bytes[1]; b = bytes[2]; a = bytes[3]; }
+        } else if (colComp == 2 && bytes.size() >= 2) {
+            r = g = b = bytes[0];
+            a = bytes[1];
+        } else if (colComp == 3 && bytes.size() >= 3) {
+            r = bytes[0];
+            g = bytes[1];
+            b = bytes[2];
+        } else if (colComp == 4 && bytes.size() >= 4) {
+            r = bytes[0];
+            g = bytes[1];
+            b = bytes[2];
+            a = bytes[3];
+        }
 
         rgbaPixels.push_back(r);
         rgbaPixels.push_back(g);
@@ -275,17 +301,13 @@ static bool ExtractPixelTexture(const std::string& content, uint32_t expressID,
 }
 
 // Parse texture data from the IFC file for all IFCINDEXEDTRIANGLETEXTUREMAP entities.
-static std::vector<TexMapInfo> ParseTextureMaps(
-    webifc::parsing::IfcLoader& loader,
-    const std::wstring& ifcDir,
-    const std::string& fileContent,
-    const ZipResourceMap* zipResources = nullptr)
-{
+static std::vector<TexMapInfo> ParseTextureMaps(const webifc::parsing::IfcLoader& loader, const std::wstring& ifcDir,
+                                                const std::string& fileContent,
+                                                const ZipResourceMap* zipResources = nullptr) {
     std::vector<TexMapInfo> result;
 
     auto texMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCINDEXEDTRIANGLETEXTUREMAP);
-    for (uint32_t tmID : texMapIDs)
-    {
+    for (uint32_t tmID : texMapIDs) {
         TexMapInfo info;
 
         // Arg 0: Maps — set of texture refs, e.g. (#35)
@@ -308,19 +330,15 @@ static std::vector<TexMapInfo> ParseTextureMaps(
         loader.MoveToArgumentOffset(tmID, 3);
         {
             auto tt = loader.GetTokenType();
-            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-            {
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
                 // Read triples until SET_END
-                while (true)
-                {
+                while (true) {
                     tt = loader.GetTokenType();
                     if (tt == webifc::parsing::IfcTokenType::SET_END)
                         break;
-                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-                    {
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
                         // read 3 integers
-                        for (int k = 0; k < 3; k++)
-                        {
+                        for (int k = 0; k < 3; k++) {
                             loader.GetTokenType(); // consume INTEGER token type
                             loader.StepBack();
                             info.uvIndices.push_back(static_cast<uint32_t>(loader.GetIntArgument()));
@@ -335,18 +353,14 @@ static std::vector<TexMapInfo> ParseTextureMaps(
         loader.MoveToArgumentOffset(texVertListID, 0);
         {
             auto tt = loader.GetTokenType();
-            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-            {
-                while (true)
-                {
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
+                while (true) {
                     tt = loader.GetTokenType();
                     if (tt == webifc::parsing::IfcTokenType::SET_END)
                         break;
-                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-                    {
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
                         // read 2 REALs
-                        for (int k = 0; k < 2; k++)
-                        {
+                        for (int k = 0; k < 2; k++) {
                             loader.GetTokenType();
                             loader.StepBack();
                             info.uvList.push_back(static_cast<float>(loader.GetDoubleArgument()));
@@ -358,12 +372,10 @@ static std::vector<TexMapInfo> ParseTextureMaps(
         }
 
         // Parse texture image data
-        if (textureID != 0 && loader.IsValidExpressID(textureID))
-        {
+        if (textureID != 0 && loader.IsValidExpressID(textureID)) {
             uint32_t texType = loader.GetLineType(textureID);
 
-            if (texType == webifc::schema::IFCIMAGETEXTURE)
-            {
+            if (texType == webifc::schema::IFCIMAGETEXTURE) {
                 // Arg 5: URLReference (string)
                 loader.MoveToArgumentOffset(textureID, 5);
                 std::string url = loader.GetDecodedStringArgument();
@@ -375,8 +387,7 @@ static std::vector<TexMapInfo> ParseTextureMaps(
 
                 // Try ZIP resources first, then filesystem
                 bool found = false;
-                if (zipResources)
-                {
+                if (zipResources) {
                     // Normalize to forward slashes and lowercase for lookup
                     std::string key = url;
                     std::replace(key.begin(), key.end(), '\\', '/');
@@ -386,42 +397,34 @@ static std::vector<TexMapInfo> ParseTextureMaps(
                     auto slash = key.rfind('/');
                     std::string nameOnly = (slash != std::string::npos) ? key.substr(slash + 1) : key;
                     auto it = zipResources->find(nameOnly);
-                    if (it == zipResources->end()) it = zipResources->find(key);
-                    if (it != zipResources->end())
-                    {
+                    if (it == zipResources->end())
+                        it = zipResources->find(key);
+                    if (it != zipResources->end()) {
                         info.imageData = it->second;
                         found = true;
                     }
                 }
-                if (!found)
-                {
+                if (!found) {
                     std::ifstream imgFile(imgPath, std::ios::binary);
-                    if (imgFile)
-                    {
+                    if (imgFile) {
                         imgFile.seekg(0, std::ios::end);
                         auto imgSize = imgFile.tellg();
                         imgFile.seekg(0, std::ios::beg);
-                        if (imgSize > 0)
-                        {
+                        if (imgSize > 0) {
                             info.imageData.resize(static_cast<size_t>(imgSize));
                             imgFile.read(reinterpret_cast<char*>(info.imageData.data()), imgSize);
                         }
                     }
                 }
-            }
-            else if (texType == webifc::schema::IFCBLOBTEXTURE)
-            {
+            } else if (texType == webifc::schema::IFCBLOBTEXTURE) {
                 // web-ifc tokenizer does not handle STEP binary (double-quoted) values,
                 // so we extract the hex string directly from the raw file content.
                 std::string hexData = ExtractBlobHex(fileContent, textureID);
                 info.imageData = HexDecode(hexData);
-            }
-            else if (texType == webifc::schema::IFCPIXELTEXTURE)
-            {
+            } else if (texType == webifc::schema::IFCPIXELTEXTURE) {
                 // web-ifc tokenizer does not handle STEP binary (double-quoted) values,
                 // so we extract pixel data directly from the raw file content.
-                ExtractPixelTexture(fileContent, textureID,
-                                    info.rgbaPixels, info.pixelW, info.pixelH);
+                ExtractPixelTexture(fileContent, textureID, info.rgbaPixels, info.pixelW, info.pixelH);
             }
         }
 
@@ -438,29 +441,38 @@ static std::vector<TexMapInfo> ParseTextureMaps(
 /* ------------------------------------------------------------------ */
 
 // Default colors by IFC element type (used when no explicit style is defined)
-struct DefaultColor { float r, g, b, a; };
+struct DefaultColor {
+    float r, g, b, a;
+};
 
-static DefaultColor GetDefaultColorForType(uint32_t ifcType)
-{
+static DefaultColor GetDefaultColorForType(uint32_t ifcType) {
     // Palette taken verbatim from IfcOpenShell's DEFAULT_STYLES dict in
     // src/ifcopenshell-python/ifcopenshell/geom/occ_utils.py
     // (https://github.com/IfcOpenShell/IfcOpenShell, LGPL-3.0,
     //  © Thomas Krijnen). Used as a fallback when the IFC file defines
     // no IfcSurfaceStyle for a given element.
     using namespace webifc::schema;
-    switch (ifcType)
-    {
-        case IFCSITE:             return {0.75f, 0.80f, 0.65f, 1.0f};
-        case IFCSLAB:             return {0.40f, 0.40f, 0.40f, 1.0f};
-        case IFCWALL:             return {0.90f, 0.90f, 0.90f, 1.0f};
-        case IFCWALLSTANDARDCASE: return {0.90f, 0.90f, 0.90f, 1.0f};
-        case IFCWINDOW:           return {0.75f, 0.80f, 0.75f, 0.3f};
-        case IFCDOOR:             return {0.55f, 0.30f, 0.15f, 1.0f};
-        case IFCBEAM:             return {0.75f, 0.70f, 0.70f, 1.0f};
-        case IFCRAILING:          return {0.65f, 0.60f, 0.60f, 1.0f};
-        case IFCMEMBER:           return {0.65f, 0.60f, 0.60f, 1.0f};
-        case IFCPLATE:            return {0.80f, 0.80f, 0.80f, 1.0f};
-        default:                  return {0.70f, 0.70f, 0.70f, 1.0f}; // "DEFAULT"
+    switch (ifcType) {
+    case IFCSITE:
+        return {0.75f, 0.80f, 0.65f, 1.0f};
+    case IFCSLAB:
+        return {0.40f, 0.40f, 0.40f, 1.0f};
+    case IFCWALL:
+    case IFCWALLSTANDARDCASE:
+        return {0.90f, 0.90f, 0.90f, 1.0f};
+    case IFCWINDOW:
+        return {0.75f, 0.80f, 0.75f, 0.3f};
+    case IFCDOOR:
+        return {0.55f, 0.30f, 0.15f, 1.0f};
+    case IFCBEAM:
+        return {0.75f, 0.70f, 0.70f, 1.0f};
+    case IFCRAILING:
+    case IFCMEMBER:
+        return {0.65f, 0.60f, 0.60f, 1.0f};
+    case IFCPLATE:
+        return {0.80f, 0.80f, 0.80f, 1.0f};
+    default:
+        return {0.70f, 0.70f, 0.70f, 1.0f}; // "DEFAULT"
     }
 }
 
@@ -476,22 +488,19 @@ struct RawGeomData {
 // geomCache: maps geometryExpressID -> cached raw geometry data.
 // When a geometry is reused, we copy from cache instead of fetching from web-ifc
 // again (web-ifc mutates geometry on each GetGeometry/Normalize cycle).
-static void CollectPlacedGeometry(
-    webifc::geometry::IfcGeometryProcessor& geomProc,
-    const webifc::geometry::IfcPlacedGeometry& placed,
-    uint32_t ifcType,
-    uint32_t expressID,
-    const std::string& elementType,
-    IFCModel& model,
-    std::unordered_map<uint32_t, RawGeomData>& geomCache)
-{
+static void CollectPlacedGeometry(webifc::geometry::IfcGeometryProcessor& geomProc,
+                                  const webifc::geometry::IfcPlacedGeometry& placed, uint32_t ifcType,
+                                  uint32_t expressID, const std::string& elementType, IFCModel& model,
+                                  std::unordered_map<uint32_t, RawGeomData>& geomCache) {
     // Look up or populate the cache
     auto it = geomCache.find(placed.geometryExpressID);
-    if (it == geomCache.end())
-    {
+    if (it == geomCache.end()) {
         webifc::geometry::IfcGeometry* geom = nullptr;
-        try { geom = &geomProc.GetGeometry(placed.geometryExpressID); }
-        catch (...) { return; }
+        try {
+            geom = &geomProc.GetGeometry(placed.geometryExpressID);
+        } catch (...) {
+            return;
+        }
 
         if (geom->vertexData.empty())
             return;
@@ -499,13 +508,13 @@ static void CollectPlacedGeometry(
             return;
 
         RawGeomData raw;
-        raw.vertexData = geom->vertexData;
-        raw.indexData = geom->indexData;
+        raw.vertexData = std::move(geom->vertexData);
+        raw.indexData = std::move(geom->indexData);
         raw.isPolygon = geom->isPolygon;
         it = geomCache.emplace(placed.geometryExpressID, std::move(raw)).first;
     }
 
-    const RawGeomData& raw = it->second;
+    const RawGeomData& raw = it->second; // cppcheck-suppress[derefInvalidIteratorRedundantCheck]
     if (raw.vertexData.empty())
         return;
 
@@ -514,27 +523,19 @@ static void CollectPlacedGeometry(
     //  - pure white (1,1,1,1) = no IfcSurfaceStyle at all
     //  - generic grey (~0.8,0.8,0.8,1) = authoring tool's default material
     auto isDefault = [&]() {
-        if (placed.color.r >= 0.99 && placed.color.g >= 0.99 &&
-            placed.color.b >= 0.99 && placed.color.a >= 0.99)
+        if (placed.color.r >= 0.99 && placed.color.g >= 0.99 && placed.color.b >= 0.99 && placed.color.a >= 0.99)
             return true;
         const double tol = 0.02;
-        if (std::abs(placed.color.r - 0.8) < tol &&
-            std::abs(placed.color.g - 0.8) < tol &&
-            std::abs(placed.color.b - 0.8) < tol &&
-            placed.color.a >= 0.99)
-            return true;
-        return false;
+        return std::abs(placed.color.r - 0.8) < tol && std::abs(placed.color.g - 0.8) < tol &&
+               std::abs(placed.color.b - 0.8) < tol && placed.color.a >= 0.99;
     };
-    if (isDefault())
-    {
+    if (isDefault()) {
         auto dc = GetDefaultColorForType(ifcType);
         mesh.color[0] = dc.r;
         mesh.color[1] = dc.g;
         mesh.color[2] = dc.b;
         mesh.color[3] = dc.a;
-    }
-    else
-    {
+    } else {
         mesh.color[0] = static_cast<float>(placed.color.r);
         mesh.color[1] = static_cast<float>(placed.color.g);
         mesh.color[2] = static_cast<float>(placed.color.b);
@@ -547,14 +548,9 @@ static void CollectPlacedGeometry(
     size_t vertCount = raw.vertexData.size() / 6;
 
     mesh.vertices.resize(vertCount * 6);
-    for (size_t v = 0; v < vertCount; v++)
-    {
-        glm::dvec4 pos(raw.vertexData[v * 6 + 0],
-                       raw.vertexData[v * 6 + 1],
-                       raw.vertexData[v * 6 + 2], 1.0);
-        glm::dvec3 nor(raw.vertexData[v * 6 + 3],
-                       raw.vertexData[v * 6 + 4],
-                       raw.vertexData[v * 6 + 5]);
+    for (size_t v = 0; v < vertCount; v++) {
+        glm::dvec4 pos(raw.vertexData[v * 6 + 0], raw.vertexData[v * 6 + 1], raw.vertexData[v * 6 + 2], 1.0);
+        glm::dvec3 nor(raw.vertexData[v * 6 + 3], raw.vertexData[v * 6 + 4], raw.vertexData[v * 6 + 5]);
 
         glm::dvec4 tpos = xform * pos;
         glm::dvec3 tnor = glm::normalize(normalMat * nor);
@@ -578,29 +574,24 @@ static void CollectPlacedGeometry(
 }
 
 // Try GetFlatMesh on expressID and collect all resulting meshes into model.
-static void CollectFlatMesh(
-    webifc::geometry::IfcGeometryProcessor& geomProc,
-    uint32_t expressID,
-    uint32_t ifcType,
-    const std::string& elementType,
-    IFCModel& model,
-    std::unordered_map<uint32_t, RawGeomData>& geomCache)
-{
+static void CollectFlatMesh(webifc::geometry::IfcGeometryProcessor& geomProc, uint32_t expressID, uint32_t ifcType,
+                            const std::string& elementType, IFCModel& model,
+                            std::unordered_map<uint32_t, RawGeomData>& geomCache) {
     webifc::geometry::IfcFlatMesh flatMesh;
-    try { flatMesh = geomProc.GetFlatMesh(expressID); }
-    catch (...) { return; }
+    try {
+        flatMesh = geomProc.GetFlatMesh(expressID);
+    } catch (...) {
+        return;
+    }
 
     for (const auto& placed : flatMesh.geometries)
         CollectPlacedGeometry(geomProc, placed, ifcType, expressID, elementType, model, geomCache);
 }
 
 // Assign texture map UV data and pending pixel data to matching meshes.
-static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& model)
-{
-    for (const auto& tm : texMaps)
-    {
-        for (auto& mesh : model.meshes)
-        {
+static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& model) {
+    for (const auto& tm : texMaps) {
+        for (auto& mesh : model.meshes) {
             if (mesh.geomExpressID != tm.faceSetID)
                 continue;
 
@@ -614,34 +605,27 @@ static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& m
             mesh.texCoords.resize(vertCount * 2, 0.0f);
             size_t uvListSize = tm.uvList.size() / 2;
 
-            for (size_t tri = 0; tri < triCount; tri++)
-            {
-                for (int k = 0; k < 3; k++)
-                {
+            for (size_t tri = 0; tri < triCount; tri++) {
+                for (int k = 0; k < 3; k++) {
                     uint32_t vertIdx = mesh.indices[tri * 3 + k];
                     uint32_t uvIdx = tm.uvIndices[tri * 3 + k] - 1;
 
-                    if (uvIdx < uvListSize && vertIdx < vertCount)
-                    {
+                    if (uvIdx < uvListSize && vertIdx < vertCount) {
                         mesh.texCoords[vertIdx * 2 + 0] = tm.uvList[uvIdx * 2 + 0];
                         mesh.texCoords[vertIdx * 2 + 1] = tm.uvList[uvIdx * 2 + 1];
                     }
                 }
             }
 
-            if (!tm.rgbaPixels.empty() && tm.pixelW > 0 && tm.pixelH > 0)
-            {
+            if (!tm.rgbaPixels.empty() && tm.pixelW > 0 && tm.pixelH > 0) {
                 mesh.pendingPixels = tm.rgbaPixels;
                 mesh.pendingTexW = tm.pixelW;
                 mesh.pendingTexH = tm.pixelH;
-            }
-            else if (!tm.imageData.empty())
-            {
-                UINT tw = 0, th = 0;
+            } else if (!tm.imageData.empty()) {
+                UINT tw = 0;
+                UINT th = 0;
                 std::vector<uint8_t> pixels;
-                if (DecodeImageToRGBA(tm.imageData.data(), tm.imageData.size(),
-                                     pixels, tw, th))
-                {
+                if (DecodeImageToRGBA(tm.imageData.data(), tm.imageData.size(), pixels, tw, th)) {
                     mesh.pendingPixels = std::move(pixels);
                     mesh.pendingTexW = tw;
                     mesh.pendingTexH = th;
@@ -652,18 +636,15 @@ static void ApplyTextureMaps(const std::vector<TexMapInfo>& texMaps, IFCModel& m
 }
 
 // Parse IFCINDEXEDCOLOURMAP entities and assign per-vertex colours to meshes.
-static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
-{
+static void ApplyColourMaps(const webifc::parsing::IfcLoader& loader, IFCModel& model) {
     auto colourMapIDs = loader.GetExpressIDsWithType(webifc::schema::IFCINDEXEDCOLOURMAP);
-    for (auto cmID : colourMapIDs)
-    {
+    for (auto cmID : colourMapIDs) {
         loader.MoveToArgumentOffset(cmID, 0);
         uint32_t faceSetID = loader.GetRefArgument();
 
         loader.MoveToArgumentOffset(cmID, 1);
         float opacity = 1.0f;
-        if (loader.GetTokenType() == webifc::parsing::IfcTokenType::REAL)
-        {
+        if (loader.GetTokenType() == webifc::parsing::IfcTokenType::REAL) {
             loader.StepBack();
             opacity = static_cast<float>(loader.GetDoubleArgument());
         }
@@ -675,10 +656,8 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
         std::vector<uint32_t> colourIndex;
         {
             auto tt = loader.GetTokenType();
-            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-            {
-                while (true)
-                {
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
+                while (true) {
                     tt = loader.GetTokenType();
                     if (tt == webifc::parsing::IfcTokenType::SET_END)
                         break;
@@ -692,17 +671,13 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
         loader.MoveToArgumentOffset(colourListID, 0);
         {
             auto tt = loader.GetTokenType();
-            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-            {
-                while (true)
-                {
+            if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
+                while (true) {
                     tt = loader.GetTokenType();
                     if (tt == webifc::parsing::IfcTokenType::SET_END)
                         break;
-                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN)
-                    {
-                        for (int k = 0; k < 3; k++)
-                        {
+                    if (tt == webifc::parsing::IfcTokenType::SET_BEGIN) {
+                        for (int k = 0; k < 3; k++) {
                             loader.GetTokenType();
                             loader.StepBack();
                             rgbList.push_back(static_cast<float>(loader.GetDoubleArgument()));
@@ -718,8 +693,7 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
 
         size_t numColours = rgbList.size() / 3;
 
-        for (auto& mesh : model.meshes)
-        {
+        for (auto& mesh : model.meshes) {
             if (mesh.geomExpressID != faceSetID)
                 continue;
 
@@ -729,8 +703,7 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
                 continue;
 
             mesh.vertexColors.resize(vertCount * 4);
-            for (size_t tri = 0; tri < triCount; tri++)
-            {
+            for (size_t tri = 0; tri < triCount; tri++) {
                 uint32_t cIdx = colourIndex[tri] - 1;
                 if (cIdx >= numColours)
                     cIdx = 0;
@@ -738,11 +711,9 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
                 float g = rgbList[cIdx * 3 + 1];
                 float b = rgbList[cIdx * 3 + 2];
 
-                for (int k = 0; k < 3; k++)
-                {
+                for (int k = 0; k < 3; k++) {
                     uint32_t vi = mesh.indices[tri * 3 + k];
-                    if (vi < vertCount)
-                    {
+                    if (vi < vertCount) {
                         mesh.vertexColors[vi * 4 + 0] = r;
                         mesh.vertexColors[vi * 4 + 1] = g;
                         mesh.vertexColors[vi * 4 + 2] = b;
@@ -760,35 +731,31 @@ static void ApplyColourMaps(webifc::parsing::IfcLoader& loader, IFCModel& model)
 
 // Extract an IFCZIP archive: returns the .ifc content as a string and
 // populates zipResources with all other files (textures etc.).
-static bool ExtractIfcZip(const wchar_t* zipPath,
-                          std::string& ifcContent,
-                          ZipResourceMap& zipResources)
-{
+static bool ExtractIfcZip(const wchar_t* zipPath, std::string& ifcContent, ZipResourceMap& zipResources) {
     // minizip-ng expects UTF-8 path
     int utf8Len = WideCharToMultiByte(CP_UTF8, 0, zipPath, -1, nullptr, 0, nullptr, nullptr);
-    if (utf8Len <= 0) return false;
+    if (utf8Len <= 0)
+        return false;
     std::string utf8Path(utf8Len - 1, '\0');
     WideCharToMultiByte(CP_UTF8, 0, zipPath, -1, utf8Path.data(), utf8Len, nullptr, nullptr);
 
     void* reader = mz_zip_reader_create();
-    if (!reader) return false;
+    if (!reader)
+        return false;
+
+    auto deleteReader = gsl::finally([&]() { mz_zip_reader_delete(&reader); });
 
     bool ok = false;
-    if (mz_zip_reader_open_file(reader, utf8Path.c_str()) == MZ_OK)
-    {
+    if (mz_zip_reader_open_file(reader, utf8Path.c_str()) == MZ_OK) {
         int32_t err = mz_zip_reader_goto_first_entry(reader);
-        while (err == MZ_OK)
-        {
+        while (err == MZ_OK) {
             mz_zip_file* fileInfo = nullptr;
-            if (mz_zip_reader_entry_get_info(reader, &fileInfo) == MZ_OK &&
-                fileInfo->filename && mz_zip_reader_entry_is_dir(reader) != MZ_OK)
-            {
+            if (mz_zip_reader_entry_get_info(reader, &fileInfo) == MZ_OK && fileInfo->filename &&
+                mz_zip_reader_entry_is_dir(reader) != MZ_OK) {
                 int32_t bufLen = mz_zip_reader_entry_save_buffer_length(reader);
-                if (bufLen > 0)
-                {
+                if (bufLen > 0) {
                     std::vector<uint8_t> buf(static_cast<size_t>(bufLen));
-                    if (mz_zip_reader_entry_save_buffer(reader, buf.data(), bufLen) == MZ_OK)
-                    {
+                    if (mz_zip_reader_entry_save_buffer(reader, buf.data(), bufLen) == MZ_OK) {
                         std::string name(fileInfo->filename);
                         // Check if this is the .ifc file
                         std::string entryExt;
@@ -798,21 +765,21 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
                         std::transform(entryExt.begin(), entryExt.end(), entryExt.begin(),
                                        [](unsigned char c) { return static_cast<char>(tolower(c)); });
 
-                        if (entryExt == "ifc" && ifcContent.empty())
-                        {
+                        if (entryExt == "ifc" && ifcContent.empty()) {
                             ifcContent.assign(reinterpret_cast<char*>(buf.data()), buf.size());
                             ok = true;
-                        }
-                        else
-                        {
+                        } else {
                             // Store as resource — use lowercase filename as key
                             std::string key = name;
                             auto slash = key.rfind('/');
-                            if (slash != std::string::npos) key = key.substr(slash + 1);
+                            if (slash != std::string::npos)
+                                key = key.substr(slash + 1);
                             auto bslash = key.rfind('\\');
-                            if (bslash != std::string::npos) key = key.substr(bslash + 1);
+                            if (bslash != std::string::npos)
+                                key = key.substr(bslash + 1);
                             std::transform(key.begin(), key.end(), key.begin(),
                                            [](unsigned char c) { return static_cast<char>(tolower(c)); });
+                            zipResources[std::move(key)] = std::move(buf);
                         }
                     }
                 }
@@ -821,15 +788,69 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
         }
         mz_zip_reader_close(reader);
     }
-    mz_zip_reader_delete(&reader);
     return ok;
 }
 
 // Forward declarations
 static void ComputeSharpEdges(IFCModel& model);
 
-static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr)
-{
+static bool ReadIfcFile(const wchar_t* filePath, std::string& content, ZipResourceMap& zipResources) {
+    std::filesystem::path fpath(filePath);
+    std::string ext = fpath.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+
+    if (ext == ".ifczip")
+        return ExtractIfcZip(filePath, content, zipResources);
+
+    // Read entire file into a string buffer
+    std::ifstream file(filePath, std::ios::binary);
+    if (!file)
+        return false;
+
+    file.seekg(0, std::ios::end);
+    auto size = file.tellg();
+    if (size <= 0)
+        return false;
+    file.seekg(0, std::ios::beg);
+
+    content.resize(static_cast<size_t>(size));
+    if (!file.read(content.data(), size))
+        return false;
+
+    return true;
+}
+
+static bool SeedCoordinationMatrix(webifc::parsing::IfcLoader& loader, const webifc::schema::IfcSchemaManager& schemaManager,
+                                   const std::vector<ifc_shared::TypeElementBatch>& typeBatches, IFCModel& model,
+                                   glm::dmat4& coordinationMatrix, uint32_t& seededExpressID) {
+    auto coordProc = ifc_shared::CreateProcessor(loader, schemaManager, /*coordinateToOrigin=*/true);
+    std::unordered_map<uint32_t, RawGeomData> seedCache;
+
+    for (const auto& tb : typeBatches) {
+        std::string typeName(schemaManager.IfcTypeCodeToType(tb.type));
+        for (auto id : tb.ids) {
+            webifc::geometry::IfcFlatMesh flatMesh;
+            try {
+                flatMesh = coordProc.GetFlatMesh(id);
+            } catch (...) {
+                continue;
+            }
+
+            if (flatMesh.geometries.empty())
+                continue;
+
+            coordinationMatrix = coordProc.GetCoordinationMatrix();
+            seededExpressID = id;
+
+            // Keep this geometry so we don't process it again in workers.
+            CollectFlatMesh(coordProc, id, tb.type, typeName, model, seedCache);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr) {
     // Silence spdlog unless WLX_IFC_LOG environment variable is set
     if (!GetEnvironmentVariableA("WLX_IFC_LOG", nullptr, 0))
         spdlog::set_level(spdlog::level::off);
@@ -840,99 +861,35 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     std::string content;
     ZipResourceMap zipResources;
 
-    // Detect .ifczip by extension
-    std::filesystem::path fpath(filePath);
-    std::string ext = fpath.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(tolower(c)); });
-
-    if (ext == ".ifczip")
-    {
-        if (!ExtractIfcZip(filePath, content, zipResources))
-            return false;
-    }
-    else
-    {
-        // Read entire file into a string buffer
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file)
-            return false;
-
-        file.seekg(0, std::ios::end);
-        auto size = file.tellg();
-        if (size <= 0)
-            return false;
-        file.seekg(0, std::ios::beg);
-
-        content.resize(static_cast<size_t>(size));
-        if (!file.read(content.data(), size))
-            return false;
-        file.close();
-    }
+    if (!ReadIfcFile(filePath, content, zipResources))
+        return false;
 
     // Set up web-ifc loader (single-threaded: parsing + extraction)
     webifc::schema::IfcSchemaManager schemaManager;
-    webifc::parsing::IfcLoader mainLoader(
-        ifc_shared::TAPE_SIZE, ifc_shared::MEMORY_LIMIT,
-        ifc_shared::LINEWRITER_BUF, schemaManager);
+    webifc::parsing::IfcLoader mainLoader(ifc_shared::TAPE_SIZE, ifc_shared::MEMORY_LIMIT, ifc_shared::LINEWRITER_BUF,
+                                          schemaManager);
 
     mainLoader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
         if (sourceOffset >= content.size())
             return 0;
-        uint32_t length = static_cast<uint32_t>(
-            (std::min)(content.size() - sourceOffset, destSize));
+        uint32_t length = static_cast<uint32_t>((std::min)(content.size() - sourceOffset, destSize));
         memcpy(dest, &content[sourceOffset], length);
         return length;
     });
 
     // ---- Collect element IDs from all types (single-threaded) ----
     size_t totalElements = 0;
-    auto typeBatches = ifc_shared::CollectTypeBatches(
-        schemaManager, mainLoader, totalElements);
+    auto typeBatches = ifc_shared::CollectTypeBatches(schemaManager, mainLoader, totalElements);
 
     // ---- Establish shared coordination matrix once (no redundant work) ----
-    // We compute the coordination matrix from the first element with geometry
-    // and keep that element's meshes, so workers can reuse the same matrix
-    // without re-processing it.
     glm::dmat4 coordinationMatrix(1.0);
     uint32_t seededExpressID = 0;
-    bool hasCoordinationMatrix = false;
-    {
-        auto coordProc = ifc_shared::CreateProcessor(
-            mainLoader, schemaManager, /*coordinateToOrigin=*/true);
-        std::unordered_map<uint32_t, RawGeomData> seedCache;
-
-        for (const auto& tb : typeBatches)
-        {
-            bool found = false;
-            std::string typeName(schemaManager.IfcTypeCodeToType(tb.type));
-            for (auto id : tb.ids)
-            {
-                webifc::geometry::IfcFlatMesh flatMesh;
-                try { flatMesh = coordProc.GetFlatMesh(id); }
-                catch (...) { continue; }
-
-                if (flatMesh.geometries.empty())
-                    continue;
-
-                coordinationMatrix = coordProc.GetCoordinationMatrix();
-                hasCoordinationMatrix = true;
-                seededExpressID = id;
-
-                // Keep this geometry so we don't process it again in workers.
-                CollectFlatMesh(coordProc, id, tb.type, typeName, model, seedCache);
-                found = true;
-                break;
-            }
-            if (found)
-                break;
-        }
-    }
+    bool hasCoordinationMatrix =
+        SeedCoordinationMatrix(mainLoader, schemaManager, typeBatches, model, coordinationMatrix, seededExpressID);
 
     // ---- Parallel geometry processing ----
     unsigned int numWorkers = std::max(1u, std::thread::hardware_concurrency());
-    if (numWorkers > ifc_shared::MAX_WORKERS)
-        numWorkers = ifc_shared::MAX_WORKERS;
+    numWorkers = std::min(numWorkers, ifc_shared::MAX_WORKERS);
 
     // Partition elements round-robin across workers
     struct PerWorker {
@@ -943,15 +900,18 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     std::vector<PerWorker> perWorker(numWorkers);
 
     auto partitioned = ifc_shared::PartitionWork(typeBatches, numWorkers);
-    for (unsigned int w = 0; w < numWorkers; w++)
-    {
-        for (auto& item : partitioned[w])
-        {
+    for (unsigned int w = 0; w < numWorkers; w++) {
+        for (const auto& item : partitioned[w]) {
             if (hasCoordinationMatrix && item.second == seededExpressID)
                 continue;
             perWorker[w].work.push_back(item);
         }
     }
+
+    // Pre-compute type name map to avoid per-element string allocations in the worker hot loop
+    std::unordered_map<uint32_t, std::string> typeNames;
+    for (const auto& tb : typeBatches)
+        typeNames.emplace(tb.type, schemaManager.IfcTypeCodeToType(tb.type));
 
     std::atomic<size_t> processedCount{0};
     std::atomic<int> lastReportedPct{-1};
@@ -960,61 +920,43 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
     // Build worker functions
     std::vector<std::function<void()>> workerFns(numWorkers);
-    for (unsigned int w = 0; w < numWorkers; w++)
-    {
-        workerFns[w] = [&, w]()
-        {
-            try
-            {
+    for (unsigned int w = 0; w < numWorkers; w++) {
+        workerFns[w] = [&, w]() {
+            try {
                 // Clone the main loader — shares parsed data (no redundant
                 // parsing, no duplicate tape) while giving each worker its
                 // own cursor for thread-safe concurrent reads.
                 std::unique_ptr<webifc::parsing::IfcLoader> wLoader(mainLoader.Clone());
 
-                auto wProc = ifc_shared::CreateProcessor(
-                    *wLoader, schemaManager, /*coordinateToOrigin=*/false);
+                auto wProc = ifc_shared::CreateProcessor(*wLoader, schemaManager, /*coordinateToOrigin=*/false);
                 if (hasCoordinationMatrix)
                     wProc.SetCoordinationMatrix(coordinationMatrix);
 
-                for (auto& [type, expressID] : perWorker[w].work)
-                {
-                    std::string typeName(schemaManager.IfcTypeCodeToType(type));
-                    CollectFlatMesh(wProc, expressID, type, typeName,
-                                    perWorker[w].localModel,
-                                    perWorker[w].geomCache);
+                for (auto& [type, expressID] : perWorker[w].work) {
+                    const std::string& typeName = typeNames[type];
+                    CollectFlatMesh(wProc, expressID, type, typeName, perWorker[w].localModel, perWorker[w].geomCache);
 
                     size_t done = ++processedCount;
-                    if (reportProgress && totalElements > 0)
-                    {
+                    if (reportProgress && totalElements > 0) {
                         int pct = static_cast<int>(done * 100 / totalElements);
                         int expected = lastReportedPct.load();
-                        if (pct / 5 != expected / 5 &&
-                            lastReportedPct.compare_exchange_strong(expected, pct))
-                        {
-                            PostMessageW(GetParent(listWin), WM_COMMAND,
-                                         MAKELONG(pct, itm_percent),
-                                         (LPARAM)listWin);
+                        if (pct / 5 != expected / 5 && lastReportedPct.compare_exchange_strong(expected, pct)) {
+                            PostMessageW(GetParent(listWin), WM_COMMAND, MAKELONG(pct, itm_percent), (LPARAM)listWin);
                         }
                     }
                 }
-            }
-            catch (const std::bad_alloc&)
-            {
+            } catch (const std::bad_alloc&) {
                 // Worker out of memory — keep whatever was collected
-            }
-            catch (...)
-            {
+            } catch (...) {
                 workerExceptions[w] = std::current_exception();
             }
         };
-
     }
 
     ifc_shared::LaunchAndWaitWorkers(std::move(workerFns), workerExceptions);
 
     // ---- Merge per-worker models ----
-    for (auto& pw : perWorker)
-    {
+    for (auto& pw : perWorker) {
         for (auto& mesh : pw.localModel.meshes)
             model.meshes.push_back(std::move(mesh));
         model.bboxMin = glm::min(model.bboxMin, pw.localModel.bboxMin);
@@ -1022,34 +964,27 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     }
 
     // Signal 100 % progress
-    if (reportProgress && totalElements > 0)
-    {
-        PostMessageW(GetParent(listWin), WM_COMMAND,
-                     MAKELONG(100, itm_percent), (LPARAM)listWin);
+    if (reportProgress && totalElements > 0) {
+        PostMessageW(GetParent(listWin), WM_COMMAND, MAKELONG(100, itm_percent), (LPARAM)listWin);
     }
 
     // Fallback: if no geometry was found via element instances, try type products
     // (e.g. IFCBOILERTYPE with IFCREPRESENTATIONMAP but no placed instance).
     // Use the main loader (single-threaded).
-    if (model.meshes.empty())
-    {
-        try
-        {
+    if (model.meshes.empty()) {
+        try {
             // Create a temporary processor from the main loader
-            auto fallbackProc = ifc_shared::CreateProcessor(
-                mainLoader, schemaManager, /*coordinateToOrigin=*/true);
+            auto fallbackProc = ifc_shared::CreateProcessor(mainLoader, schemaManager, /*coordinateToOrigin=*/true);
             std::unordered_map<uint32_t, RawGeomData> fallbackCache;
 
-            auto repMapIDs = mainLoader.GetExpressIDsWithType(
-                webifc::schema::IFCREPRESENTATIONMAP);
-            std::string fallbackType(schemaManager.IfcTypeCodeToType(
-                webifc::schema::IFCREPRESENTATIONMAP));
-            for (auto repMapID : repMapIDs)
-                CollectFlatMesh(fallbackProc, repMapID,
-                                webifc::schema::IFCREPRESENTATIONMAP,
-                                fallbackType, model, fallbackCache);
-        } // end try
-        catch (const std::bad_alloc&) {}
+            auto repMapIDs = mainLoader.GetExpressIDsWithType(webifc::schema::IFCREPRESENTATIONMAP);
+            std::string fallbackType(schemaManager.IfcTypeCodeToType(webifc::schema::IFCREPRESENTATIONMAP));
+            for (auto repMapID : repMapIDs) {
+                CollectFlatMesh(fallbackProc, repMapID, webifc::schema::IFCREPRESENTATIONMAP, fallbackType, model,
+                                fallbackCache);
+            }
+        } catch (const std::bad_alloc&) {
+        }
     }
 
     // --- Parse texture maps and assign UV data to meshes ---
@@ -1059,24 +994,25 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
         ifcDir = p.parent_path().wstring();
     }
 
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const ZipResourceMap* pZipRes = zipResources.empty() ? nullptr : &zipResources;
-    auto texMaps = ParseTextureMaps(mainLoader, ifcDir, content, pZipRes);
-    ApplyTextureMaps(texMaps, model);
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(hr)) {
+        const ZipResourceMap* pZipRes = zipResources.empty() ? nullptr : &zipResources;
+        auto texMaps = ParseTextureMaps(mainLoader, ifcDir, content, pZipRes);
+        ApplyTextureMaps(texMaps, model);
 
-    // --- Parse indexed colour maps (per-face colours) ---
-    ApplyColourMaps(mainLoader, model);
+        // --- Parse indexed colour maps (per-face colours) ---
+        ApplyColourMaps(mainLoader, model);
 
-    // --- Parse IFC property sets for hover popup ---
-    try
-    {
-        LoadIfcUnits(mainLoader, model);
-        LoadIfcProperties(mainLoader, model);
+        // --- Parse IFC property sets for hover popup ---
+        try {
+            LoadIfcUnits(mainLoader, model);
+            LoadIfcProperties(mainLoader, model);
+        } catch (const std::bad_alloc&) {
+        } catch (...) {
+        }
+
+        CoUninitialize();
     }
-    catch (const std::bad_alloc&) {}
-    catch (...) {}
-
-    CoUninitialize();
 
     // Release the (potentially large) file content buffer
     content.clear();
@@ -1095,13 +1031,12 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 /*  Per-window state                                                  */
 /* ------------------------------------------------------------------ */
 
-struct PluginState
-{
+struct PluginState {
     IFCModel model;
 
     // OpenGL context
     HGLRC hGLRC = nullptr;
-    HDC   hDC   = nullptr;
+    HDC hDC = nullptr;
 
     // Appearance
     bool darkMode = true;
@@ -1113,11 +1048,11 @@ struct PluginState
     float rotX = 30.0f, rotY = -45.0f;
     float zoom = 1.0f;
     float panX = 0.0f, panY = 0.0f;
-    int   width = 1, height = 1;
+    int width = 1, height = 1;
 
     // Drag state
-    bool  dragging = false;
-    int   dragButton = 0; // 1=left, 2=middle, 3=right
+    bool dragging = false;
+    int dragButton = 0; // 1=left, 2=middle, 3=right
     POINT dragStart{};
     float dragRotX = 0, dragRotY = 0;
     float dragPanX = 0, dragPanY = 0;
@@ -1128,8 +1063,8 @@ struct PluginState
     //             2 = thread done (thread posted message, UI owns cleanup)
     std::atomic<int> loadState{0};
     std::atomic<uint32_t> loadGen{0}; // generation counter to discard stale messages
-    bool loading = false;    // true while background thread is running
-    bool loadFailed = false; // true if loading finished with no geometry
+    bool loading = false;             // true while background thread is running
+    bool loadFailed = false;          // true if loading finished with no geometry
 
     // Status bar (toggled by key S)
     bool showStatusBar = false;
@@ -1141,7 +1076,7 @@ struct PluginState
 
     // Hover/entity inspection
     size_t hoveredMeshIndex = SIZE_MAX;
-    bool showPopup = false;            // show property popup on hover (toggle with 'B')
+    bool showPopup = false; // show property popup on hover (toggle with 'B')
     POINT cursorPos{};
 };
 
@@ -1149,20 +1084,15 @@ struct PluginState
 /*  Statistics helpers                                                */
 /* ------------------------------------------------------------------ */
 
-static void ComputeModelStatistics(PluginState* s)
-{
+static void ComputeModelStatistics(PluginState* s) {
     uint32_t vertexCount = 0;
     uint32_t triangleCount = 0;
     uint32_t elementCount = 0;
 
-    for (const auto& mesh : s->model.meshes)
-    {
-        if (mesh.isPolyline)
-        {
+    for (const auto& mesh : s->model.meshes) {
+        if (mesh.isPolyline) {
             elementCount++;
-        }
-        else if (!mesh.indices.empty())
-        {
+        } else if (!mesh.indices.empty()) {
             elementCount++;
             vertexCount += static_cast<uint32_t>(mesh.vertices.size() / 6); // 6 floats per vertex (x,y,z, nx,ny,nz)
             triangleCount += static_cast<uint32_t>(mesh.indices.size() / 3);
@@ -1174,177 +1104,148 @@ static void ComputeModelStatistics(PluginState* s)
     s->elementCount = elementCount;
 }
 
-// Per-mesh sharp-edge + all-edge detection.
-// Boundary edges (count==1) are included as sharp — they cover both
-// mesh-perimeter edges and cross-mesh edges (e.g. cube faces).
-// Vertices at the same geometric position are welded first; IFC tessellators
-// often emit triangle soup (no shared vertex indices), so welding is required
-// to recognise shared edges and avoid drawing internal triangulation lines.
-static void ComputeSharpEdges(IFCModel& model)
-{
-    constexpr double kSharpAngleDeg = 60.0;
-    const double kSharpCos = std::cos(glm::radians(kSharpAngleDeg));
+struct QuantPos {
+    int64_t x, y, z;
+    bool operator==(const QuantPos& o) const noexcept {
+        return x == o.x && y == o.y && z == o.z;
+    }
+};
 
-    for (auto& mesh : model.meshes)
-    {
-        if (mesh.isPolyline || mesh.vertices.empty() || mesh.indices.empty())
+struct QuantPosHash {
+    size_t operator()(const QuantPos& p) const noexcept {
+        auto h = static_cast<size_t>(p.x);
+        h ^= static_cast<size_t>(p.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(p.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct EdgeInfo {
+    glm::dvec3 normal{0, 0, 0};
+    uint32_t count = 0;
+    bool sharp = false;
+    uint32_t origA = 0;
+    uint32_t origB = 0;
+};
+
+static std::vector<uint32_t> WeldVertices(const std::vector<float>& vertices, size_t vertCount,
+                                          const glm::dvec3& bboxMin, const glm::dvec3& bboxMax) {
+    glm::dvec3 ext = bboxMax - bboxMin;
+    double meshSize = glm::length(ext);
+    if (meshSize <= 0.0)
+        meshSize = 1.0;
+    double weldTol = meshSize * 1e-6;
+    weldTol = std::max(weldTol, 1e-12);
+
+    auto quantize = [&](double v) -> int64_t { return static_cast<int64_t>(std::llround(v / weldTol)); };
+
+    std::vector<uint32_t> weldRemap(vertCount);
+    std::unordered_map<QuantPos, uint32_t, QuantPosHash> weldMap;
+    weldMap.reserve(vertCount);
+
+    for (size_t v = 0; v < vertCount; ++v) {
+        QuantPos qp{quantize(vertices[v * 6]), quantize(vertices[v * 6 + 1]), quantize(vertices[v * 6 + 2])};
+        auto it = weldMap.find(qp);
+        if (it == weldMap.end()) {
+            auto idx = static_cast<uint32_t>(weldMap.size());
+            weldMap.emplace(qp, idx);
+            weldRemap[v] = idx;
+        } else {
+            weldRemap[v] = it->second;
+        }
+    }
+    return weldRemap;
+}
+
+static void ClassifyEdges(const std::vector<float>& vertices, const std::vector<uint32_t>& indices,
+                          const std::vector<uint32_t>& weldRemap, double kSharpCos, IFCModelMesh& mesh) {
+    size_t vertCount = vertices.size() / 6;
+    size_t triCount = indices.size() / 3;
+
+    std::unordered_map<uint64_t, EdgeInfo> edgeMap;
+    edgeMap.reserve(triCount * 2);
+
+    for (size_t t = 0; t < triCount; ++t) {
+        uint32_t i0 = indices[t * 3];
+        uint32_t i1 = indices[t * 3 + 1];
+        uint32_t i2 = indices[t * 3 + 2];
+        if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
             continue;
 
-        size_t vertCount = mesh.vertices.size() / 6;
-        size_t triCount = mesh.indices.size() / 3;
+        uint32_t w0 = weldRemap[i0];
+        uint32_t w1 = weldRemap[i1];
+        uint32_t w2 = weldRemap[i2];
+        if (w0 == w1 || w1 == w2 || w2 == w0)
+            continue;
 
-        // ---- Weld vertices that coincide within a tolerance ----
-        glm::dvec3 ext = mesh.bboxMax - mesh.bboxMin;
-        double meshSize = glm::length(ext);
-        if (meshSize <= 0.0)
-            meshSize = 1.0;
-        double weldTol = meshSize * 1e-6;
-        if (weldTol < 1e-12)
-            weldTol = 1e-12;
+        glm::dvec3 p0(vertices[i0 * 6], vertices[i0 * 6 + 1], vertices[i0 * 6 + 2]);
+        glm::dvec3 p1(vertices[i1 * 6], vertices[i1 * 6 + 1], vertices[i1 * 6 + 2]);
+        glm::dvec3 p2(vertices[i2 * 6], vertices[i2 * 6 + 1], vertices[i2 * 6 + 2]);
+        glm::dvec3 fn = glm::cross(p1 - p0, p2 - p0);
 
-        auto quantize = [&](double v) -> int64_t
-        {
-            return static_cast<int64_t>(std::llround(v / weldTol));
-        };
-
-        struct QuantPos
-        {
-            int64_t x, y, z;
-            bool operator==(const QuantPos& o) const noexcept
-            {
-                return x == o.x && y == o.y && z == o.z;
-            }
-        };
-
-        struct QuantPosHash
-        {
-            size_t operator()(const QuantPos& p) const noexcept
-            {
-                size_t h = static_cast<size_t>(p.x);
-                h ^= static_cast<size_t>(p.y) + 0x9e3779b9 + (h << 6) + (h >> 2);
-                h ^= static_cast<size_t>(p.z) + 0x9e3779b9 + (h << 6) + (h >> 2);
-                return h;
-            }
-        };
-
-        std::vector<uint32_t> weldRemap(vertCount);
-        std::unordered_map<QuantPos, uint32_t, QuantPosHash> weldMap;
-        weldMap.reserve(vertCount);
-
-        for (size_t v = 0; v < vertCount; ++v)
-        {
-            QuantPos qp{
-                quantize(mesh.vertices[v * 6 + 0]),
-                quantize(mesh.vertices[v * 6 + 1]),
-                quantize(mesh.vertices[v * 6 + 2])
-            };
-            auto it = weldMap.find(qp);
-            if (it == weldMap.end())
-            {
-                uint32_t idx = static_cast<uint32_t>(weldMap.size());
-                weldMap.emplace(qp, idx);
-                weldRemap[v] = idx;
-            }
-            else
-            {
-                weldRemap[v] = it->second;
-            }
-        }
-
-        // ---- Detect sharp edges using welded vertex indices ----
-        struct EdgeInfo
-        {
-            glm::dvec3 normal{0, 0, 0};
-            uint32_t count = 0;
-            bool sharp = false;
-            uint32_t origA = 0;
-            uint32_t origB = 0;
-        };
-        std::unordered_map<uint64_t, EdgeInfo> edgeMap;
-        edgeMap.reserve(triCount * 2);
-
-        for (size_t t = 0; t < triCount; ++t)
-        {
-            uint32_t i0 = mesh.indices[t * 3 + 0];
-            uint32_t i1 = mesh.indices[t * 3 + 1];
-            uint32_t i2 = mesh.indices[t * 3 + 2];
-            if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
-                continue;
-
-            uint32_t w0 = weldRemap[i0];
-            uint32_t w1 = weldRemap[i1];
-            uint32_t w2 = weldRemap[i2];
-            if (w0 == w1 || w1 == w2 || w2 == w0)
-                continue; // degenerate after welding
-
-            glm::dvec3 p0(mesh.vertices[i0 * 6 + 0], mesh.vertices[i0 * 6 + 1], mesh.vertices[i0 * 6 + 2]);
-            glm::dvec3 p1(mesh.vertices[i1 * 6 + 0], mesh.vertices[i1 * 6 + 1], mesh.vertices[i1 * 6 + 2]);
-            glm::dvec3 p2(mesh.vertices[i2 * 6 + 0], mesh.vertices[i2 * 6 + 1], mesh.vertices[i2 * 6 + 2]);
-            glm::dvec3 fn = glm::cross(p1 - p0, p2 - p0);
-
-            auto addEdge = [&](uint32_t origA, uint32_t origB, uint32_t weldA, uint32_t weldB)
-            {
-                uint64_t key = (static_cast<uint64_t>(std::min(weldA, weldB)) << 32)
-                             | static_cast<uint64_t>(std::max(weldA, weldB));
-                auto& e = edgeMap[key];
-                if (e.count == 0)
-                {
-                    e.normal = fn;
-                    e.origA = origA;
-                    e.origB = origB;
+        auto addEdge = [&](uint32_t origA, uint32_t origB, uint32_t weldA, uint32_t weldB) {
+            uint64_t key =
+                (static_cast<uint64_t>(std::min(weldA, weldB)) << 32) | static_cast<uint64_t>(std::max(weldA, weldB));
+            auto& e = edgeMap[key];
+            if (e.count == 0) {
+                e.normal = fn;
+                e.origA = origA;
+                e.origB = origB;
+            } else {
+                double lenSq1 = glm::dot(e.normal, e.normal);
+                double lenSq2 = glm::dot(fn, fn);
+                if (lenSq1 > 1e-20 && lenSq2 > 1e-20) {
+                    double d = glm::dot(glm::normalize(e.normal), glm::normalize(fn));
+                    if (d < kSharpCos)
+                        e.sharp = true;
                 }
-                else
-                {
-                    double lenSq1 = glm::dot(e.normal, e.normal);
-                    double lenSq2 = glm::dot(fn, fn);
-                    if (lenSq1 > 1e-20 && lenSq2 > 1e-20)
-                    {
-                        double d = glm::dot(glm::normalize(e.normal),
-                                            glm::normalize(fn));
-                        if (d < kSharpCos)
-                            e.sharp = true;
-                    }
-                }
-                e.count++;
-            };
-            addEdge(i0, i1, w0, w1);
-            addEdge(i1, i2, w1, w2);
-            addEdge(i2, i0, w2, w0);
-        }
-
-        mesh.edgeIndices.clear();
-        mesh.allEdgeIndices.clear();
-        mesh.edgeIndices.reserve(edgeMap.size() * 2);
-        mesh.allEdgeIndices.reserve(edgeMap.size() * 2);
-
-        for (const auto& kv : edgeMap)
-        {
-            const auto& e = kv.second;
-            uint32_t a = e.origA;
-            uint32_t b = e.origB;
-
-            // All deduplicated edges go to allEdgeIndices (visMode 3).
-            mesh.allEdgeIndices.push_back(a);
-            mesh.allEdgeIndices.push_back(b);
-
-            // Sharp edges: boundary (count==1) OR interior diverging (count>=2 && sharp).
-            if (e.count == 1 || e.sharp)
-            {
-                mesh.edgeIndices.push_back(a);
-                mesh.edgeIndices.push_back(b);
             }
+            e.count++;
+        };
+        addEdge(i0, i1, w0, w1);
+        addEdge(i1, i2, w1, w2);
+        addEdge(i2, i0, w2, w0);
+    }
+
+    mesh.edgeIndices.clear();
+    mesh.allEdgeIndices.clear();
+    mesh.edgeIndices.reserve(edgeMap.size() * 2);
+    mesh.allEdgeIndices.reserve(edgeMap.size() * 2);
+
+    for (const auto& kv : edgeMap) {
+        const auto& e = kv.second;
+        uint32_t a = e.origA;
+        uint32_t b = e.origB;
+
+        // All deduplicated edges go to allEdgeIndices (visMode 3).
+        mesh.allEdgeIndices.push_back(a);
+        mesh.allEdgeIndices.push_back(b);
+
+        // Sharp edges: boundary (count==1) OR interior diverging (count>=2 && sharp).
+        if (e.count == 1 || e.sharp) {
+            mesh.edgeIndices.push_back(a);
+            mesh.edgeIndices.push_back(b);
         }
     }
 }
 
-static uint64_t QueryWorkingSetBytes()
-{
+static void ComputeSharpEdges(IFCModel& model) {
+    constexpr double kSharpAngleDeg = 60.0;
+    const double kSharpCos = std::cos(glm::radians(kSharpAngleDeg));
+
+    for (auto& mesh : model.meshes) {
+        if (mesh.isPolyline || mesh.vertices.empty() || mesh.indices.empty())
+            continue;
+
+        auto weldRemap = WeldVertices(mesh.vertices, mesh.vertices.size() / 6, mesh.bboxMin, mesh.bboxMax);
+        ClassifyEdges(mesh.vertices, mesh.indices, weldRemap, kSharpCos, mesh);
+    }
+}
+
+static uint64_t QueryWorkingSetBytes() {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof(pmc);
-    if (GetProcessMemoryInfo(GetCurrentProcess(),
-                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
-                             sizeof(pmc)))
-    {
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
         return static_cast<uint64_t>(pmc.WorkingSetSize);
     }
     return 0;
@@ -1354,50 +1255,129 @@ static uint64_t QueryWorkingSetBytes()
 /*  OpenGL helpers                                                    */
 /* ------------------------------------------------------------------ */
 
-static void SetupProjection(PluginState* s)
-{
+static void UploadTextures(IFCModel& model) {
+    for (auto& mesh : model.meshes) {
+        if (!mesh.pendingPixels.empty() && mesh.glTexID == 0) {
+            GLuint tex = 0;
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(mesh.pendingTexW),
+                         static_cast<GLsizei>(mesh.pendingTexH), 0, GL_RGBA, GL_UNSIGNED_BYTE, mesh.pendingPixels.data());
+            mesh.glTexID = tex;
+            mesh.pendingPixels.clear();
+            mesh.pendingPixels.shrink_to_fit();
+        }
+    }
+}
+
+static void DrawMeshesBasic(const IFCModel& model) {
+    for (const auto& mesh : model.meshes) {
+        if (mesh.vertices.empty())
+            continue;
+
+        if (mesh.isPolyline) {
+            glDisable(GL_LIGHTING);
+            glColor4fv(mesh.color);
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+            glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(mesh.vertices.size() / 6));
+            glDisableClientState(GL_VERTEX_ARRAY);
+            glEnable(GL_LIGHTING);
+            continue;
+        }
+
+        if (mesh.indices.empty())
+            continue;
+
+        bool hasTexture = (mesh.glTexID != 0 && !mesh.texCoords.empty());
+
+        if (hasTexture) {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, mesh.glTexID);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        }
+
+        bool hasVertColors = !mesh.vertexColors.empty();
+
+        if (hasVertColors) {
+            glEnableClientState(GL_COLOR_ARRAY);
+        } else {
+            glColor4fv(mesh.color);
+        }
+
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+        glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
+
+        if (hasVertColors)
+            glColorPointer(4, GL_FLOAT, 0, mesh.vertexColors.data());
+
+        if (hasTexture) {
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, 0, mesh.texCoords.data());
+        }
+
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()), GL_UNSIGNED_INT, mesh.indices.data());
+
+        if (hasTexture)
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        if (hasVertColors)
+            glDisableClientState(GL_COLOR_ARRAY);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+
+        if (hasTexture) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+}
+
+static void SetupProjection(PluginState* s) {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
     double aspect = (s->height > 0) ? static_cast<double>(s->width) / s->height : 1.0;
     double dist = s->model.radius * 3.0 / s->zoom;
     double nearP = dist * 0.01;
-    double farP  = dist * 100.0;
+    double farP = dist * 100.0;
 
-    if (s->ortho)
-    {
+    if (s->ortho) {
         double halfH = dist * tan(glm::radians(22.5));
         double halfW = halfH * aspect;
         glOrtho(-halfW, halfW, -halfH, halfH, nearP, farP);
-    }
-    else
-    {
+    } else {
         gluPerspective(45.0, aspect, nearP, farP);
     }
 
     glMatrixMode(GL_MODELVIEW);
 }
 
-static void RenderStatusBar(HWND hwnd, PluginState* s)
-{
+static void RenderStatusBar(HWND hwnd, PluginState* s) {
     const int sbHeight = 23;
     int sbTop = s->height - sbHeight;
-    if (sbTop < 0) sbTop = 0;
+    sbTop = std::max(sbTop, 0);
 
     // Get DC for this window and render text overlay
     HDC hdc = GetDC(hwnd);
-    if (!hdc) return;
+    if (!hdc)
+        return;
+
+    auto releaseDC = gsl::finally([&]() { ReleaseDC(hwnd, hdc); });
 
     // Background
-    HBRUSH sbBg = CreateSolidBrush(
-        s->darkMode ? RGB(45, 45, 45) : RGB(240, 240, 240));
+    HBRUSH sbBg = CreateSolidBrush(s->darkMode ? RGB(45, 45, 45) : RGB(240, 240, 240));
     RECT sbRect = {0, sbTop, s->width, s->height};
     FillRect(hdc, &sbRect, sbBg);
     DeleteObject(sbBg);
 
     // Top border line
-    HPEN sbPen = CreatePen(PS_SOLID, 1,
-        s->darkMode ? RGB(80, 80, 80) : RGB(180, 180, 180));
+    HPEN sbPen = CreatePen(PS_SOLID, 1, s->darkMode ? RGB(80, 80, 80) : RGB(180, 180, 180));
     HPEN oldPen = (HPEN)SelectObject(hdc, sbPen);
     MoveToEx(hdc, 0, sbTop, nullptr);
     LineTo(hdc, s->width, sbTop);
@@ -1405,43 +1385,43 @@ static void RenderStatusBar(HWND hwnd, PluginState* s)
     DeleteObject(sbPen);
 
     // Font
-    HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    HFONT oldFont = (HFONT)SelectObject(hdc, hFont);
+    auto hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    auto oldFont = (HFONT)SelectObject(hdc, hFont);
+    auto restoreFont = gsl::finally([&]() { SelectObject(hdc, oldFont); });
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc,
-        s->darkMode ? RGB(200, 200, 200) : RGB(60, 60, 60));
+    SetTextColor(hdc, s->darkMode ? RGB(200, 200, 200) : RGB(60, 60, 60));
 
     wchar_t buf[256];
 
     const wchar_t* modeStr = L"Faces";
-    switch (s->visMode)
-    {
-        case 1: modeStr = L"Faces+Sharp"; break;
-        case 2: modeStr = L"Wireframe"; break;
-        case 3: modeStr = L"Faces+All"; break;
+    switch (s->visMode) {
+    case 1:
+        modeStr = L"Faces+Sharp";
+        break;
+    case 2:
+        modeStr = L"Wireframe";
+        break;
+    case 3:
+        modeStr = L"Faces+All";
+        break;
+    default:
+        break;
     }
 
     // Left side: View mode, Elements, Vertices, Triangles
     RECT leftRect = {8, sbTop, s->width / 2, s->height};
-    int len = swprintf_s(buf, L"%s  |  Elements: %u  |  Vertices: %u  |  Triangles: %u",
-        modeStr, s->elementCount, s->vertexCount, s->triangleCount);
-    DrawTextW(hdc, buf, -1, &leftRect,
-        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    swprintf_s(buf, L"%s  |  Elements: %u  |  Vertices: %u  |  Triangles: %u", modeStr, s->elementCount, s->vertexCount,
+               s->triangleCount);
+    DrawTextW(hdc, buf, -1, &leftRect, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Right side: Peak Memory, Load Time
     RECT rightRect = {s->width / 2, sbTop, s->width - 8, s->height};
-    double memMB = s->peakMemory / (1024.0 * 1024.0);
-    swprintf_s(buf, L"Peak Memory: %.1f MB  |  Load Time: %.1f ms",
-        memMB, s->loadTimeMs);
-    DrawTextW(hdc, buf, -1, &rightRect,
-        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT);
-
-    SelectObject(hdc, oldFont);
-    ReleaseDC(hwnd, hdc);
+    double memMB = static_cast<double>(s->peakMemory) / (1024.0 * 1024.0);
+    swprintf_s(buf, L"Peak Memory: %.1f MB  |  Load Time: %.1f ms", memMB, s->loadTimeMs);
+    DrawTextW(hdc, buf, -1, &rightRect, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT);
 }
 
-static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
-{
+static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool skipOverlays = false) {
     wglMakeCurrent(s->hDC, s->hGLRC);
 
     glViewport(0, 0, s->width, s->height);
@@ -1479,26 +1459,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
     glRotatef(s->rotY, 0.0f, 1.0f, 0.0f);
     glTranslated(-s->model.center.x, -s->model.center.y, -s->model.center.z);
 
-    // Upload any pending textures (must happen in GL context)
-    for (auto& mesh : s->model.meshes)
-    {
-        if (!mesh.pendingPixels.empty() && mesh.glTexID == 0)
-        {
-            GLuint tex = 0;
-            glGenTextures(1, &tex);
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                         mesh.pendingTexW, mesh.pendingTexH, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, mesh.pendingPixels.data());
-            mesh.glTexID = tex;
-            mesh.pendingPixels.clear();
-            mesh.pendingPixels.shrink_to_fit();
-        }
-    }
+    UploadTextures(s->model);
 
     const bool wireframe = (s->visMode == 2);
     const bool showSharpEdges = (s->visMode == 1);
@@ -1507,86 +1468,15 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
     glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
     if (wireframe)
         glLineWidth(1.0f);
-    if (!wireframe)
-    {
+    if (!wireframe) {
         // Keep filled surfaces slightly behind to reduce edge z-fighting.
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.0f, 1.0f);
     }
 
-    // Draw meshes
-    for (size_t mi = 0; mi < s->model.meshes.size(); mi++)
-    {
-        const auto& mesh = s->model.meshes[mi];
-        if (mesh.vertices.empty())
-            continue;
+    DrawMeshesBasic(s->model);
 
-        if (mesh.isPolyline)
-        {
-            // Render polyline/curve geometry as GL_LINE_STRIP
-            glDisable(GL_LIGHTING);
-            glColor4fv(mesh.color);
-            glEnableClientState(GL_VERTEX_ARRAY);
-            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
-            glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(mesh.vertices.size() / 6));
-            glDisableClientState(GL_VERTEX_ARRAY);
-            glEnable(GL_LIGHTING);
-            continue;
-        }
-
-        if (mesh.indices.empty())
-            continue;
-
-        bool hasTexture = (mesh.glTexID != 0 && !mesh.texCoords.empty());
-
-        if (hasTexture)
-        {
-            glEnable(GL_TEXTURE_2D);
-            glBindTexture(GL_TEXTURE_2D, mesh.glTexID);
-            // Let texture modulate with the lighting color
-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-        }
-
-        bool hasVertColors = !mesh.vertexColors.empty();
-
-        if (hasVertColors)
-            glEnableClientState(GL_COLOR_ARRAY);
-        else
-            glColor4fv(mesh.color);
-
-        glEnableClientState(GL_VERTEX_ARRAY);
-        glEnableClientState(GL_NORMAL_ARRAY);
-        glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
-        glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
-
-        if (hasVertColors)
-            glColorPointer(4, GL_FLOAT, 0, mesh.vertexColors.data());
-
-        if (hasTexture)
-        {
-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-            glTexCoordPointer(2, GL_FLOAT, 0, mesh.texCoords.data());
-        }
-
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()),
-                       GL_UNSIGNED_INT, mesh.indices.data());
-
-        if (hasTexture)
-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        if (hasVertColors)
-            glDisableClientState(GL_COLOR_ARRAY);
-        glDisableClientState(GL_NORMAL_ARRAY);
-        glDisableClientState(GL_VERTEX_ARRAY);
-
-        if (hasTexture)
-        {
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glDisable(GL_TEXTURE_2D);
-        }
-    }
-
-    if (showSharpEdges || showAllEdges)
-    {
+    if (showSharpEdges || showAllEdges) {
         // Edge overlay: draw mesh edges on top of faces.
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_LIGHTING);
@@ -1598,13 +1488,13 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
         glLineWidth(2.0f);
 
-        if (s->darkMode)
+        if (s->darkMode) {
             glColor4f(0.08f, 0.08f, 0.08f, 1.0f);
-        else
+        } else {
             glColor4f(0.22f, 0.22f, 0.22f, 1.0f);
+        }
 
-        for (const auto& mesh : s->model.meshes)
-        {
+        for (const auto& mesh : s->model.meshes) {
             if (mesh.isPolyline || mesh.vertices.empty())
                 continue;
 
@@ -1614,8 +1504,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
 
             glEnableClientState(GL_VERTEX_ARRAY);
             glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
-            glDrawElements(GL_LINES, static_cast<GLsizei>(indices.size()),
-                           GL_UNSIGNED_INT, indices.data());
+            glDrawElements(GL_LINES, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, indices.data());
             glDisableClientState(GL_VERTEX_ARRAY);
         }
 
@@ -1625,11 +1514,9 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
     }
 
     // ---- Hover highlight overlay (green semi-transparent) ----
-    if (s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size())
-    {
+    if (!skipOverlays && s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size()) {
         const auto& hmesh = s->model.meshes[s->hoveredMeshIndex];
-        if (!hmesh.vertices.empty() && !hmesh.indices.empty() && !hmesh.isPolyline)
-        {
+        if (!hmesh.vertices.empty() && !hmesh.indices.empty() && !hmesh.isPolyline) {
             glDisable(GL_LIGHTING);
             glEnable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(-1.0f, -1.0f);
@@ -1640,8 +1527,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
             glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
             glEnableClientState(GL_VERTEX_ARRAY);
             glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), hmesh.vertices.data());
-            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()),
-                           GL_UNSIGNED_INT, hmesh.indices.data());
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()), GL_UNSIGNED_INT, hmesh.indices.data());
             glDisableClientState(GL_VERTEX_ARRAY);
 
             // Wireframe outline in darker green
@@ -1650,8 +1536,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
             glLineWidth(2.0f);
             glEnableClientState(GL_VERTEX_ARRAY);
             glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), hmesh.vertices.data());
-            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()),
-                           GL_UNSIGNED_INT, hmesh.indices.data());
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(hmesh.indices.size()), GL_UNSIGNED_INT, hmesh.indices.data());
             glDisableClientState(GL_VERTEX_ARRAY);
             glLineWidth(1.0f);
 
@@ -1667,17 +1552,13 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
 
     SwapBuffers(s->hDC);
 
-    // Render status bar overlay if enabled
-    if (s->showStatusBar)
+    if (!skipOverlays && s->showStatusBar)
         RenderStatusBar(hwnd, s);
 
-    // ---- GDI popup overlay for entity properties ----
-    if (overlayDC && s->showPopup && s->hoveredMeshIndex != SIZE_MAX &&
-        s->hoveredMeshIndex < s->model.meshes.size())
-    {
-        RenderEntityPopup(overlayDC, s->model, s->model.meshes[s->hoveredMeshIndex],
-                          s->hoveredMeshIndex, s->darkMode, s->cursorPos,
-                          s->width, s->height);
+    if (!skipOverlays && overlayDC && s->showPopup && s->hoveredMeshIndex != SIZE_MAX &&
+        s->hoveredMeshIndex < s->model.meshes.size()) {
+        RenderEntityPopup(overlayDC, s->model, s->model.meshes[s->hoveredMeshIndex], s->hoveredMeshIndex, s->darkMode,
+                          s->cursorPos, s->width, s->height);
     }
 }
 
@@ -1685,16 +1566,15 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr)
 /*  GL context setup / teardown                                       */
 /* ------------------------------------------------------------------ */
 
-static bool CreateGLContext(HWND hwnd, PluginState* s)
-{
+static bool CreateGLContext(HWND hwnd, PluginState* s) {
     s->hDC = GetDC(hwnd);
     if (!s->hDC)
         return false;
 
     PIXELFORMATDESCRIPTOR pfd{};
-    pfd.nSize      = sizeof(pfd);
-    pfd.nVersion   = 1;
-    pfd.dwFlags    = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA;
     pfd.cColorBits = 32;
     pfd.cDepthBits = 24;
@@ -1702,16 +1582,14 @@ static bool CreateGLContext(HWND hwnd, PluginState* s)
     pfd.iLayerType = PFD_MAIN_PLANE;
 
     int fmt = ChoosePixelFormat(s->hDC, &pfd);
-    if (!fmt || !SetPixelFormat(s->hDC, fmt, &pfd))
-    {
+    if (!fmt || !SetPixelFormat(s->hDC, fmt, &pfd)) {
         ReleaseDC(hwnd, s->hDC);
         s->hDC = nullptr;
         return false;
     }
 
     s->hGLRC = wglCreateContext(s->hDC);
-    if (!s->hGLRC)
-    {
+    if (!s->hGLRC) {
         ReleaseDC(hwnd, s->hDC);
         s->hDC = nullptr;
         return false;
@@ -1721,16 +1599,13 @@ static bool CreateGLContext(HWND hwnd, PluginState* s)
     return true;
 }
 
-static void DestroyGLContext(HWND hwnd, PluginState* s)
-{
-    if (s->hGLRC)
-    {
+static void DestroyGLContext(HWND hwnd, PluginState* s) {
+    if (s->hGLRC) {
         wglMakeCurrent(nullptr, nullptr);
         wglDeleteContext(s->hGLRC);
         s->hGLRC = nullptr;
     }
-    if (s->hDC)
-    {
+    if (s->hDC) {
         ReleaseDC(hwnd, s->hDC);
         s->hDC = nullptr;
     }
@@ -1740,8 +1615,7 @@ static void DestroyGLContext(HWND hwnd, PluginState* s)
 /*  Camera reset helper                                               */
 /* ------------------------------------------------------------------ */
 
-static void ResetCamera(PluginState* s)
-{
+static void ResetCamera(PluginState* s) {
     s->rotX = 30.0f;
     s->rotY = -45.0f;
     s->zoom = 1.0f;
@@ -1753,21 +1627,18 @@ static void ResetCamera(PluginState* s)
 /*  Window procedure                                                  */
 /* ------------------------------------------------------------------ */
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
-{
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
-    switch (msg)
-    {
-    case WM_SIZE:
-    {
-        if (!s) break;
-        s->width  = LOWORD(lParam);
+    switch (msg) {
+    case WM_SIZE: {
+        if (!s)
+            break;
+        s->width = LOWORD(lParam);
         s->height = HIWORD(lParam);
-        if (s->width < 1) s->width = 1;
-        if (s->height < 1) s->height = 1;
-        if (s->hGLRC)
-        {
+        s->width = std::max(s->width, 1);
+        s->height = std::max(s->height, 1);
+        if (s->hGLRC) {
             wglMakeCurrent(s->hDC, s->hGLRC);
             glViewport(0, 0, s->width, s->height);
             SetupProjection(s);
@@ -1776,33 +1647,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    case WM_PAINT:
-    {
+    case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (s && s->loading)
-        {
+        auto endPaint = gsl::finally([&]() { EndPaint(hwnd, &ps); });
+        if (s && s->loading) {
             RECT rc;
             GetClientRect(hwnd, &rc);
-            if (s->darkMode)
-            {
+            if (s->darkMode) {
                 FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
                 SetTextColor(hdc, RGB(200, 200, 200));
-            }
-            else
-            {
+            } else {
                 FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH)));
                 SetTextColor(hdc, RGB(60, 60, 60));
             }
             SetBkMode(hdc, TRANSPARENT);
-            DrawTextW(hdc, L"Loading...", -1, &rc,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            EndPaint(hwnd, &ps);
+            DrawTextW(hdc, L"Loading...", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return 0;
         }
         if (s && s->hGLRC)
             RenderScene(hwnd, s, hdc);
-        EndPaint(hwnd, &ps);
         return 0;
     }
 
@@ -1810,8 +1674,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 1; // suppress flicker
 
     case WM_MOUSELEAVE:
-        if (s && s->hoveredMeshIndex != SIZE_MAX)
-        {
+        if (s && s->hoveredMeshIndex != SIZE_MAX) {
             s->hoveredMeshIndex = SIZE_MAX;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1821,9 +1684,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
 
     /* ---- mouse rotation (left drag) ---- */
-    case WM_LBUTTONDOWN:
-    {
-        if (!s) break;
+    case WM_LBUTTONDOWN: {
+        if (!s)
+            break;
         SetFocus(hwnd);
         s->dragging = true;
         s->dragButton = 1;
@@ -1836,9 +1699,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     /* ---- mouse pan (middle or right drag) ---- */
     case WM_MBUTTONDOWN:
-    case WM_RBUTTONDOWN:
-    {
-        if (!s) break;
+    case WM_RBUTTONDOWN: {
+        if (!s)
+            break;
         SetFocus(hwnd);
         s->dragging = true;
         s->dragButton = (msg == WM_MBUTTONDOWN) ? 2 : 3;
@@ -1849,9 +1712,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
-    case WM_MOUSEMOVE:
-    {
-        if (!s) break;
+    case WM_MOUSEMOVE: {
+        if (!s)
+            break;
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
         s->cursorPos = {x, y};
@@ -1863,38 +1726,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         // Hover detection when not dragging
-        if (!s->dragging && s->hGLRC)
-        {
+        if (!s->dragging && s->hGLRC) {
             size_t hit = HitTest(s->hDC, s->hGLRC, s->model, x, y, s->width, s->height);
-            if (hit != s->hoveredMeshIndex)
-            {
+            if (hit != s->hoveredMeshIndex) {
                 s->hoveredMeshIndex = hit;
                 InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            else if (s->showPopup)
-            {
+            } else if (s->showPopup) {
                 // Refresh popup position on mouse move
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
 
-        if (!s->dragging) return 0;
+        if (!s->dragging)
+            return 0;
 
         int dx = x - s->dragStart.x;
         int dy = y - s->dragStart.y;
 
         if (s->dragButton == 1) // rotation
         {
-            s->rotY = s->dragRotY + dx * 0.5f;
-            s->rotX = s->dragRotX + dy * 0.5f;
-            if (s->rotX > 90.0f) s->rotX = 90.0f;
-            if (s->rotX < -90.0f) s->rotX = -90.0f;
-        }
-        else // pan
+            s->rotY = s->dragRotY + static_cast<float>(dx) * 0.5f;
+            s->rotX = std::clamp(s->dragRotX + static_cast<float>(dy) * 0.5f, -90.0f, 90.0f);
+        } else // pan
         {
-            float scale = static_cast<float>(s->model.radius * 2.0 / s->height / s->zoom);
-            s->panX = s->dragPanX + dx * scale;
-            s->panY = s->dragPanY - dy * scale;
+            auto scale = static_cast<float>(s->model.radius * 2.0 / s->height / s->zoom);
+            s->panX = s->dragPanX + static_cast<float>(dx) * scale;
+            s->panY = s->dragPanY - static_cast<float>(dy) * scale;
         }
         s->hoveredMeshIndex = SIZE_MAX; // hide hover while dragging
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1903,99 +1760,83 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_LBUTTONUP:
     case WM_MBUTTONUP:
-    case WM_RBUTTONUP:
-    {
-        if (!s) break;
+    case WM_RBUTTONUP: {
+        if (!s)
+            break;
         s->dragging = false;
         ReleaseCapture();
         return 0;
     }
 
     /* ---- mouse wheel zoom ---- */
-    case WM_MOUSEWHEEL:
-    {
-        if (!s) break;
+    case WM_MOUSEWHEEL: {
+        if (!s)
+            break;
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         float factor = (delta > 0) ? 1.1f : 1.0f / 1.1f;
-        s->zoom *= factor;
-        if (s->zoom < 0.01f) s->zoom = 0.01f;
-        if (s->zoom > 1000.0f) s->zoom = 1000.0f;
+        s->zoom = std::clamp(s->zoom * factor, 0.01f, 1000.0f);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
     /* ---- double-click: reset view ---- */
-    case WM_LBUTTONDBLCLK:
-    {
-        if (!s) break;
-        s->rotX = 30.0f;
-        s->rotY = -45.0f;
-        s->zoom = 1.0f;
-        s->panX = 0.0f;
-        s->panY = 0.0f;
+    case WM_LBUTTONDBLCLK: {
+        if (!s)
+            break;
+        ResetCamera(s);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
-    case WM_KEYDOWN:
-    {
-        if (!s) break;
-        if (wParam == 'G')
-        {
+    case WM_KEYDOWN: {
+        if (!s)
+            break;
+        if (wParam == 'G') {
             s->visMode = static_cast<uint8_t>((s->visMode + 1) % 4);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == 'B')
-        {
+        if (wParam == 'B') {
             s->showPopup = !s->showPopup;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == 'O')
-        {
+        if (wParam == 'O') {
             s->ortho = !s->ortho;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_LEFT)
-        {
+        if (wParam == VK_LEFT) {
             s->rotY -= 5.0f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_RIGHT)
-        {
+        if (wParam == VK_RIGHT) {
             s->rotY += 5.0f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_UP)
-        {
+        if (wParam == VK_UP) {
             s->rotX -= 5.0f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_DOWN)
-        {
+        if (wParam == VK_DOWN) {
             s->rotX += 5.0f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_ADD || wParam == VK_OEM_PLUS)
-        {
+        if (wParam == VK_ADD || wParam == VK_OEM_PLUS) {
             s->zoom *= 1.1f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_SUBTRACT || wParam == VK_OEM_MINUS)
-        {
+        if (wParam == VK_SUBTRACT || wParam == VK_OEM_MINUS) {
             s->zoom /= 1.1f;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == VK_HOME)
-        {
+        if (wParam == VK_HOME) {
             s->rotX = 30.0f;
             s->rotY = -45.0f;
             s->zoom = 1.0f;
@@ -2004,8 +1845,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (wParam == 'S')
-        {
+        if (wParam == 'S') {
             s->showStatusBar = !s->showStatusBar;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2013,9 +1853,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         break;
     }
 
-    case WM_IFC_LOAD_DONE:
-    {
-        if (!s) break;
+    case WM_IFC_LOAD_DONE: {
+        if (!s)
+            break;
         // wParam carries the generation of the load that finished.
         // Ignore stale messages from a previous load.
         if (static_cast<uint32_t>(wParam) != s->loadGen.load())
@@ -2026,18 +1866,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             s->loadThread.join();
         s->loading = false;
 
-        if (s->model.meshes.empty())
-        {
+        if (s->model.meshes.empty()) {
             s->loadFailed = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 
         // Now create GL context and render
-        if (!s->hGLRC)
-        {
-            if (!CreateGLContext(hwnd, s))
-            {
+        if (!s->hGLRC) {
+            if (!CreateGLContext(hwnd, s)) {
                 s->loadFailed = true;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -2050,14 +1887,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_NCDESTROY:
-        if (s)
-        {
+        if (s) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             // Try to transition 0 (running) → 1 (cancel).
             // If successful, the thread will delete s when it finishes.
             int expected = 0;
-            if (s->loading && s->loadState.compare_exchange_strong(expected, 1))
-            {
+            if (s->loading && s->loadState.compare_exchange_strong(expected, 1)) {
                 // Thread is still running — detach; thread will delete s.
                 // Clean up GL resources now — the thread doesn't own them and
                 // the window is about to be destroyed.
@@ -2065,9 +1900,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 DestroyGLContext(hwnd, s);
                 if (s->loadThread.joinable())
                     s->loadThread.detach();
-            }
-            else
-            {
+            } else {
                 // Thread already finished (state==2) or no thread running
                 if (s->loadThread.joinable())
                     s->loadThread.join();
@@ -2077,6 +1910,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
         return 0;
+    default:
+        break;
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2086,17 +1921,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 /*  Window class registration                                         */
 /* ------------------------------------------------------------------ */
 
-static void EnsureClassRegistered()
-{
+static void EnsureClassRegistered() {
     if (g_classRegistered)
         return;
 
     WNDCLASSEXW wc{};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC;
-    wc.lpfnWndProc   = WndProc;
-    wc.hInstance     = g_hInst;
-    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = WND_CLASS;
 
     if (RegisterClassExW(&wc))
@@ -2109,65 +1943,51 @@ static void EnsureClassRegistered()
 
 // Called from DllMain(DLL_PROCESS_DETACH) to safely release the static
 // preview thread so its destructor does not call std::terminate.
-void CleanupPreviewThread()
-{
+void CleanupPreviewThread() {
     if (g_previewThread.joinable())
         g_previewThread.detach();
 }
 
 // WLX plugin API — exports controlled via .def file
 
-void __stdcall ListGetDetectString(char* DetectString, int maxlen)
-{
+void __stdcall ListGetDetectString(char* DetectString, int maxlen) {
     const char* ds = "EXT=\"IFC\" | EXT=\"IFCZIP\"";
     lstrcpynA(DetectString, ds, maxlen);
 }
 
-void __stdcall ListSetDefaultParams(ListDefaultParamStruct* /*dps*/)
-{
+void __stdcall ListSetDefaultParams([[maybe_unused]] ListDefaultParamStruct* dps) {
     // No configuration file needed for now
 }
 
 // SEH wrapper — cannot coexist with C++ objects that have destructors in
 // the same function, so it lives in its own helper.
-static bool LoadIfcGeometrySafe(const wchar_t* path, IFCModel& model, HWND listWin = nullptr)
-{
-    __try
-    {
+static bool LoadIfcGeometrySafe(const wchar_t* path, IFCModel& model, HWND listWin = nullptr) {
+    __try {
         return LoadIfcGeometry(path, model, listWin);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState* s, uint32_t gen)
-{
+static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState* s, uint32_t gen) {
     auto startTime = std::chrono::high_resolution_clock::now();
     uint64_t baselineWorkingSet = QueryWorkingSetBytes();
     std::atomic<bool> sampleWorkingSet{true};
     uint64_t peakWorkingSet = baselineWorkingSet;
 
     std::thread wsSampler([&]() {
-        while (sampleWorkingSet.load(std::memory_order_relaxed))
-        {
+        while (sampleWorkingSet.load(std::memory_order_relaxed)) {
             uint64_t ws = QueryWorkingSetBytes();
-            if (ws > peakWorkingSet)
-                peakWorkingSet = ws;
+            peakWorkingSet = std::max(ws, peakWorkingSet);
             Sleep(20);
         }
         uint64_t ws = QueryWorkingSetBytes();
-        if (ws > peakWorkingSet)
-            peakWorkingSet = ws;
+        peakWorkingSet = std::max(ws, peakWorkingSet);
     });
 
-    try
-    {
+    try {
         LoadIfcGeometrySafe(filePath.c_str(), s->model, hwnd);
-    }
-    catch (...)
-    {
+    } catch (...) {
         // Swallow all exceptions so the thread never calls std::terminate
     }
 
@@ -2180,30 +2000,27 @@ static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState*
         wsSampler.join();
 
     // Per-load peak memory over baseline so it resets each new load.
-    if (peakWorkingSet >= baselineWorkingSet)
+    if (peakWorkingSet >= baselineWorkingSet) {
         s->peakMemory = peakWorkingSet - baselineWorkingSet;
-    else
+    } else {
         s->peakMemory = 0;
+    }
 
     // Try to transition 0 (running) → 2 (done).
     // If the state is already 1 (cancel), the window was destroyed and we own s.
     // If the state is already 2 (ListLoadNextW pre-empted us), do nothing — caller owns s.
     int expected = 0;
-    if (s->loadState.compare_exchange_strong(expected, 2))
-    {
+    if (s->loadState.compare_exchange_strong(expected, 2)) {
         // Successfully transitioned to done — post message to UI thread
         PostMessageW(hwnd, WM_IFC_LOAD_DONE, static_cast<WPARAM>(gen), 0);
-    }
-    else if (expected == 1)
-    {
+    } else if (expected == 1) {
         // State was 1 (cancel) — window is gone, we own s
         delete s;
     }
     // else: state was 2 (ListLoadNextW pre-empted us) — do nothing, caller owns s
 }
 
-HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
-{
+HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags) {
     EnsureClassRegistered();
 
     auto* s = new (std::nothrow) PluginState();
@@ -2214,19 +2031,15 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
 
     RECT rc;
     GetClientRect(ParentWin, &rc);
-    s->width  = rc.right - rc.left;
+    s->width = rc.right - rc.left;
     s->height = rc.bottom - rc.top;
-    if (s->width < 1) s->width = 1;
-    if (s->height < 1) s->height = 1;
+    s->width = std::max(s->width, 1);
+    s->height = std::max(s->height, 1);
 
-    HWND hwnd = CreateWindowExW(
-        0, WND_CLASS, L"",
-        WS_CHILD | WS_VISIBLE,
-        0, 0, s->width, s->height,
-        ParentWin, nullptr, g_hInst, nullptr);
+    HWND hwnd = CreateWindowExW(0, WND_CLASS, L"", WS_CHILD | WS_VISIBLE, 0, 0, s->width, s->height, ParentWin, nullptr,
+                                g_hInst, nullptr);
 
-    if (!hwnd)
-    {
+    if (!hwnd) {
         delete s;
         return nullptr;
     }
@@ -2247,8 +2060,7 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
     return hwnd;
 }
 
-HWND __stdcall ListLoad(HWND ParentWin, char* FileToLoad, int ShowFlags)
-{
+HWND __stdcall ListLoad(HWND ParentWin, char* FileToLoad, int ShowFlags) {
     if (!FileToLoad)
         return nullptr;
     int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);
@@ -2257,9 +2069,7 @@ HWND __stdcall ListLoad(HWND ParentWin, char* FileToLoad, int ShowFlags)
     return ListLoadW(ParentWin, wpath.data(), ShowFlags);
 }
 
-int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, int ShowFlags)
-{
-    (void)ParentWin;
+int __stdcall ListLoadNextW([[maybe_unused]] HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, int ShowFlags) {
     auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(PluginWin, GWLP_USERDATA));
     if (!s)
         return LISTPLUGIN_ERROR;
@@ -2278,8 +2088,7 @@ int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, i
         s->loadThread.join();
 
     // Delete old GL textures before loading new file
-    if (s->hGLRC)
-    {
+    if (s->hGLRC) {
         wglMakeCurrent(s->hDC, s->hGLRC);
         s->model.deleteTextures();
     }
@@ -2300,8 +2109,7 @@ int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, i
     return LISTPLUGIN_OK;
 }
 
-int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileToLoad, int ShowFlags)
-{
+int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileToLoad, int ShowFlags) {
     if (!FileToLoad)
         return LISTPLUGIN_ERROR;
     int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);
@@ -2310,20 +2118,16 @@ int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileToLoad, int
     return ListLoadNextW(ParentWin, PluginWin, wpath.data(), ShowFlags);
 }
 
-void __stdcall ListCloseWindow(HWND ListWin)
-{
+void __stdcall ListCloseWindow(HWND ListWin) {
     auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(ListWin, GWLP_USERDATA));
-    if (s)
-    {
+    if (s) {
         s->peakMemory = 0;
         s->loadTimeMs = 0.0;
     }
     DestroyWindow(ListWin);
 }
 
-int __stdcall ListSendCommand(HWND ListWin, int Command, int Parameter)
-{
-    (void)Parameter;
+int __stdcall ListSendCommand(HWND ListWin, int Command, [[maybe_unused]] int Parameter) {
     if (!ListWin)
         return LISTPLUGIN_ERROR;
 
@@ -2331,61 +2135,63 @@ int __stdcall ListSendCommand(HWND ListWin, int Command, int Parameter)
     if (!s)
         return LISTPLUGIN_ERROR;
 
-    switch (Command)
-    {
-        case lc_copy:
-        {
-            // Read current OpenGL framebuffer
-            wglMakeCurrent(s->hDC, s->hGLRC);
-            int w = s->width;
-            int h = s->height;
-            if (w <= 0 || h <= 0)
-                return LISTPLUGIN_ERROR;
-
-            // Allocate a DIB section for clipboard
-            BITMAPINFOHEADER bih = {};
-            bih.biSize = sizeof(BITMAPINFOHEADER);
-            bih.biWidth = w;
-            bih.biHeight = h; // bottom-up (matches GL's pixel order)
-            bih.biPlanes = 1;
-            bih.biBitCount = 24;
-            bih.biCompression = BI_RGB;
-            bih.biSizeImage = ((w * 3 + 3) & ~3) * h;
-
-            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + bih.biSizeImage);
-            if (!hMem)
-                return LISTPLUGIN_ERROR;
-
-            auto* pData = reinterpret_cast<BYTE*>(GlobalLock(hMem));
-            memcpy(pData, &bih, sizeof(BITMAPINFOHEADER));
-
-            BYTE* pixels = pData + sizeof(BITMAPINFOHEADER);
-            int rowBytes = ((w * 3 + 3) & ~3);
-            glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            glReadPixels(0, 0, w, h, GL_BGR_EXT, GL_UNSIGNED_BYTE, pixels);
-
-            // glReadPixels row stride may differ from DIB stride — re-pack if needed
-            // (with PACK_ALIGNMENT=4, both use the same 4-byte aligned stride, so no repack needed)
-
-            GlobalUnlock(hMem);
-
-            if (OpenClipboard(ListWin))
-            {
-                EmptyClipboard();
-                if (SetClipboardData(CF_DIB, hMem))
-                {
-                    CloseClipboard();
-                    return LISTPLUGIN_OK;
-                }
-                CloseClipboard();
-            }
-
-            GlobalFree(hMem);
+    switch (Command) {
+    case lc_copy: {
+        // Read current OpenGL framebuffer
+        wglMakeCurrent(s->hDC, s->hGLRC);
+        int w = s->width;
+        int h = s->height;
+        if (w <= 0 || h <= 0)
             return LISTPLUGIN_ERROR;
+
+        // Render without overlays so the capture is a clean view
+        RenderScene(ListWin, s, nullptr, /*skipOverlays=*/true);
+
+        BITMAPINFOHEADER bih = {};
+        bih.biSize = sizeof(BITMAPINFOHEADER);
+        bih.biWidth = w;
+        bih.biHeight = h;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB;
+        bih.biSizeImage = ((w * 3 + 3) & ~3) * h;
+
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + bih.biSizeImage);
+        if (!hMem)
+            return LISTPLUGIN_ERROR;
+
+        auto freeMem = gsl::finally([&]() {
+            if (hMem)
+                GlobalFree(hMem);
+        });
+
+        auto* pData = reinterpret_cast<BYTE*>(GlobalLock(hMem));
+        memcpy(pData, &bih, sizeof(BITMAPINFOHEADER));
+
+        BYTE* pixels = pData + sizeof(BITMAPINFOHEADER);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, w, h, GL_BGR_EXT, GL_UNSIGNED_BYTE, pixels);
+
+        GlobalUnlock(hMem);
+
+        // Restore normal view (with overlays)
+        InvalidateRect(ListWin, nullptr, FALSE);
+
+        if (OpenClipboard(ListWin)) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_DIB, hMem)) {
+                hMem = nullptr;
+                CloseClipboard();
+                return LISTPLUGIN_OK;
+            }
+            CloseClipboard();
         }
 
-        default:
-            break;
+        return LISTPLUGIN_ERROR;
+    }
+
+    default:
+        break;
     }
 
     return LISTPLUGIN_OK;
@@ -2395,15 +2201,14 @@ int __stdcall ListSendCommand(HWND ListWin, int Command, int Parameter)
 /*  Preview bitmap (thumbnail) support                                */
 /* ------------------------------------------------------------------ */
 
-HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height,
-                                        char* /*contentbuf*/, int /*contentbuflen*/)
-{
+HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height, char* /*contentbuf*/,
+                                        int /*contentbuflen*/) {
     if (!FileToLoad || width <= 0 || height <= 0)
         return nullptr;
 
     // Clamp to reasonable max to avoid excessive memory allocation
-    if (width > 4096) width = 4096;
-    if (height > 4096) height = 4096;
+    width = std::min(width, 4096);
+    height = std::min(height, 4096);
 
     auto result = std::make_shared<PreviewLoadResult>();
     if (!result->hEvent)
@@ -2418,8 +2223,10 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     // Load geometry in a background thread; wait up to 30 s.
     // The shared_ptr guarantees the event and model stay alive even if we time out.
     g_previewThread = std::thread([result, filePath = std::wstring(FileToLoad)]() {
-        try { result->success = LoadIfcGeometrySafe(filePath.c_str(), result->model); }
-        catch (...) {}
+        try {
+            result->success = LoadIfcGeometrySafe(filePath.c_str(), result->model);
+        } catch (...) {
+        }
         SetEvent(result->hEvent);
     });
 
@@ -2435,25 +2242,22 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
 
     // Create a hidden helper window for the offscreen GL context.
     // Use the built-in "STATIC" class to avoid interference with the plugin WndProc.
-    HWND hwnd = CreateWindowExW(
-        0, L"STATIC", L"",
-        WS_POPUP,
-        0, 0, width, height,
-        nullptr, nullptr, g_hInst, nullptr);
+    HWND hwnd = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, width, height, nullptr, nullptr, g_hInst, nullptr);
     if (!hwnd)
         return nullptr;
 
+    auto cleanupHwnd = gsl::finally([&]() { DestroyWindow(hwnd); });
+
     HDC hDC = GetDC(hwnd);
     if (!hDC)
-    {
-        DestroyWindow(hwnd);
         return nullptr;
-    }
+
+    auto cleanupDC = gsl::finally([&]() { ReleaseDC(hwnd, hDC); });
 
     PIXELFORMATDESCRIPTOR pfd{};
-    pfd.nSize      = sizeof(pfd);
-    pfd.nVersion   = 1;
-    pfd.dwFlags    = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
     pfd.iPixelType = PFD_TYPE_RGBA;
     pfd.cColorBits = 32;
     pfd.cDepthBits = 24;
@@ -2462,20 +2266,16 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
 
     int fmt = ChoosePixelFormat(hDC, &pfd);
     if (!fmt || !SetPixelFormat(hDC, fmt, &pfd))
-    {
-        ReleaseDC(hwnd, hDC);
-        DestroyWindow(hwnd);
         return nullptr;
-    }
 
     HGLRC hGLRC = wglCreateContext(hDC);
     if (!hGLRC)
-    {
-        ReleaseDC(hwnd, hDC);
-        DestroyWindow(hwnd);
         return nullptr;
-    }
 
+    auto cleanupGL = gsl::finally([&]() {
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(hGLRC);
+    });
     wglMakeCurrent(hDC, hGLRC);
 
     // Render the scene with default camera
@@ -2486,7 +2286,7 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     double aspect = static_cast<double>(width) / height;
     double dist = model.radius * 3.0;
     double nearP = dist * 0.01;
-    double farP  = dist * 100.0;
+    double farP = dist * 100.0;
     gluPerspective(45.0, aspect, nearP, farP);
     glMatrixMode(GL_MODELVIEW);
 
@@ -2515,94 +2315,8 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     glRotatef(-45.0f, 0.0f, 1.0f, 0.0f);
     glTranslated(-model.center.x, -model.center.y, -model.center.z);
 
-    // Upload textures
-    for (auto& mesh : model.meshes)
-    {
-        if (!mesh.pendingPixels.empty() && mesh.glTexID == 0)
-        {
-            GLuint tex = 0;
-            glGenTextures(1, &tex);
-            glBindTexture(GL_TEXTURE_2D, tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                         mesh.pendingTexW, mesh.pendingTexH, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, mesh.pendingPixels.data());
-            mesh.glTexID = tex;
-            mesh.pendingPixels.clear();
-            mesh.pendingPixels.shrink_to_fit();
-        }
-    }
-
-    // Draw meshes
-    for (const auto& mesh : model.meshes)
-    {
-        if (mesh.vertices.empty())
-            continue;
-
-        if (mesh.isPolyline)
-        {
-            glDisable(GL_LIGHTING);
-            glColor4fv(mesh.color);
-            glEnableClientState(GL_VERTEX_ARRAY);
-            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
-            glDrawArrays(GL_LINE_STRIP, 0, static_cast<GLsizei>(mesh.vertices.size() / 6));
-            glDisableClientState(GL_VERTEX_ARRAY);
-            glEnable(GL_LIGHTING);
-            continue;
-        }
-
-        if (mesh.indices.empty())
-            continue;
-
-        bool hasTexture = (mesh.glTexID != 0 && !mesh.texCoords.empty());
-
-        if (hasTexture)
-        {
-            glEnable(GL_TEXTURE_2D);
-            glBindTexture(GL_TEXTURE_2D, mesh.glTexID);
-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-        }
-
-        bool hasVertColors = !mesh.vertexColors.empty();
-
-        if (hasVertColors)
-            glEnableClientState(GL_COLOR_ARRAY);
-        else
-            glColor4fv(mesh.color);
-
-        glEnableClientState(GL_VERTEX_ARRAY);
-        glEnableClientState(GL_NORMAL_ARRAY);
-        glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
-        glNormalPointer(GL_FLOAT, 6 * sizeof(float), mesh.vertices.data() + 3);
-
-        if (hasVertColors)
-            glColorPointer(4, GL_FLOAT, 0, mesh.vertexColors.data());
-
-        if (hasTexture)
-        {
-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-            glTexCoordPointer(2, GL_FLOAT, 0, mesh.texCoords.data());
-        }
-
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()),
-                       GL_UNSIGNED_INT, mesh.indices.data());
-
-        if (hasTexture)
-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        if (hasVertColors)
-            glDisableClientState(GL_COLOR_ARRAY);
-        glDisableClientState(GL_NORMAL_ARRAY);
-        glDisableClientState(GL_VERTEX_ARRAY);
-
-        if (hasTexture)
-        {
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glDisable(GL_TEXTURE_2D);
-        }
-    }
+    UploadTextures(model);
+    DrawMeshesBasic(model);
 
     glFinish();
 
@@ -2612,19 +2326,15 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
 
     // Clean up GL resources
     model.deleteTextures();
-    wglMakeCurrent(nullptr, nullptr);
-    wglDeleteContext(hGLRC);
-    ReleaseDC(hwnd, hDC);
-    DestroyWindow(hwnd);
 
     // Create a 32-bit BGRA DIB section for alpha-aware preview.
     // TC uses AlphaBlend to composite if biBitCount==32 and any pixel has non-zero alpha.
     BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth       = width;
-    bmi.bmiHeader.biHeight      = height; // positive = bottom-up (matches GL row order)
-    bmi.bmiHeader.biPlanes      = 1;
-    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
     void* dibBits = nullptr;
@@ -2633,12 +2343,10 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
         return nullptr;
 
     // Convert RGBA (GL) → premultiplied BGRA (DIB), row by row
-    uint8_t* dst = static_cast<uint8_t*>(dibBits);
-    for (int y = 0; y < height; y++)
-    {
+    auto* dst = static_cast<uint8_t*>(dibBits);
+    for (int y = 0; y < height; y++) {
         const uint8_t* src = pixels.data() + y * width * 4;
-        for (int x = 0; x < width; x++)
-        {
+        for (int x = 0; x < width; x++) {
             uint8_t r = src[x * 4 + 0];
             uint8_t g = src[x * 4 + 1];
             uint8_t b = src[x * 4 + 2];
@@ -2654,9 +2362,7 @@ HBITMAP __stdcall ListGetPreviewBitmapW(WCHAR* FileToLoad, int width, int height
     return hBmp;
 }
 
-HBITMAP __stdcall ListGetPreviewBitmap(char* FileToLoad, int width, int height,
-                                       char* contentbuf, int contentbuflen)
-{
+HBITMAP __stdcall ListGetPreviewBitmap(char* FileToLoad, int width, int height, char* contentbuf, int contentbuflen) {
     if (!FileToLoad)
         return nullptr;
     int len = MultiByteToWideChar(CP_ACP, 0, FileToLoad, -1, nullptr, 0);

@@ -260,6 +260,14 @@ paket-files/
 __pycache__/
 *.pyc
 
-
 /package/*.wlx
 /package/*.wlx64
+
+# Python virtual environment
+.venv/
+
+# IFC example files
+/examples/
+
+# clang-tidy standalone flags (machine-specific absolute paths)
+/src/compile_flags.txt

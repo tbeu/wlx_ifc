@@ -1,0 +1,54 @@
+// cppcheck suppressions for wlx_ifc
+// Format: <error-id>[:<file>]
+
+// === Windows/WIC/OpenGL headers not available to cppcheck ===
+missingIncludeSystem
+unmatchedSuppression
+
+// === Intentional use of #pragma once ===
+#pragmaOnce
+
+// === `using std::min; using std::max;` forced by windows.h ===
+usingNamespace
+
+// === OpenGL interop requires C-style casts in some places ===
+cstyleCast
+
+// === Preprocessor constants used as function parameters ===
+constParameterCallback
+
+// === noexcept(false) is used for OpenGL/WIC interop ===
+noexceptDetection
+
+// === Some structs initialized member-by-member (false positive uninitMember) ===
+uninitMember
+
+// === Return values checked in debug builds only ===
+unusedVariable
+
+// === Cast between unrelated types in OpenGL/WIC interop ===
+invalidPointerCast
+
+// === Total Commander plugin API: signatures must match header exactly ===
+constParameterPointer:*/wlx_ifc.cpp
+
+// === Standard main() argv signature, can't add const ===
+constParameter:*/test_ifc.cpp
+constParameter:*/bench_ifc.cpp
+
+// === listplug.h is a 3rd-party Total Commander API header ===
+unusedStructMember:*/listplug.h
+uninitMemberVarNoCtor:*/listplug.h
+funcArgNamesDifferentUnnamed:*/listplug.h
+
+// === Fetched dependencies — suppress all checks ===
+*:*/_deps/*
+
+// === cppcheck C++ parsing false positive on std::wstring ===
+syntaxError
+
+// === Variable scope reduction is minor style; current placement is fine ===
+variableScope
+
+// === cppcheck startup info message ===
+checkersReport
