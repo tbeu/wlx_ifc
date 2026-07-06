@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <wincodec.h>
+#include <psapi.h>
 #include <GL/gl.h>
 #include <GL/glu.h>
 
@@ -45,6 +46,7 @@
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "psapi.lib")
 
 // Map of filename (lowercase) -> file data, populated from IFCZIP archives
 using ZipResourceMap = std::unordered_map<std::string, std::vector<uint8_t>>;
@@ -69,6 +71,8 @@ struct IFCModelMesh
     std::vector<float> texCoords; // interleaved: u,v per vertex (empty if no texture)
     std::vector<float> vertexColors; // per-vertex RGBA (4 floats per vertex, empty if uniform)
     std::vector<uint32_t> indices;
+    std::vector<uint32_t> edgeIndices; // line-list indices for sharp edges (visMode 1)
+    std::vector<uint32_t> allEdgeIndices; // line-list indices for all triangle edges (visMode 3)
     float color[4];
     uint32_t geomExpressID = 0;        // source geometry expressID for texture matching
     bool isPolyline = false;           // true for curve/polyline geometry (render as GL_LINE_STRIP)
@@ -868,7 +872,6 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
                             if (bslash != std::string::npos) key = key.substr(bslash + 1);
                             std::transform(key.begin(), key.end(), key.begin(),
                                            [](unsigned char c) { return static_cast<char>(tolower(c)); });
-                            zipResources[key] = std::move(buf);
                         }
                     }
                 }
@@ -880,6 +883,9 @@ static bool ExtractIfcZip(const wchar_t* zipPath,
     mz_zip_reader_delete(&reader);
     return ok;
 }
+
+// Forward declarations
+static void ComputeSharpEdges(IFCModel& model);
 
 static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr)
 {
@@ -943,9 +949,45 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     auto typeBatches = ifc_shared::CollectTypeBatches(
         schemaManager, mainLoader, totalElements);
 
+    // ---- Establish shared coordination matrix once (no redundant work) ----
+    // We compute the coordination matrix from the first element with geometry
+    // and keep that element's meshes, so workers can reuse the same matrix
+    // without re-processing it.
+    glm::dmat4 coordinationMatrix(1.0);
+    uint32_t seededExpressID = 0;
+    bool hasCoordinationMatrix = false;
+    {
+        auto coordProc = ifc_shared::CreateProcessor(
+            mainLoader, schemaManager, /*coordinateToOrigin=*/true);
+        std::unordered_map<uint32_t, RawGeomData> seedCache;
+
+        for (const auto& tb : typeBatches)
+        {
+            bool found = false;
+            for (auto id : tb.ids)
+            {
+                webifc::geometry::IfcFlatMesh flatMesh;
+                try { flatMesh = coordProc.GetFlatMesh(id); }
+                catch (...) { continue; }
+
+                if (flatMesh.geometries.empty())
+                    continue;
+
+                coordinationMatrix = coordProc.GetCoordinationMatrix();
+                hasCoordinationMatrix = true;
+                seededExpressID = id;
+
+                // Keep this geometry so we don't process it again in workers.
+                CollectFlatMesh(coordProc, id, tb.type, model, seedCache);
+                found = true;
+                break;
+            }
+            if (found)
+                break;
+        }
+    }
+
     // ---- Parallel geometry processing ----
-    // Workers use coordinateToOrigin=false; the camera frames the model
-    // via model.center computed from the aggregate bounding box.
     unsigned int numWorkers = std::max(1u, std::thread::hardware_concurrency());
     if (numWorkers > ifc_shared::MAX_WORKERS)
         numWorkers = ifc_shared::MAX_WORKERS;
@@ -960,7 +1002,14 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
     auto partitioned = ifc_shared::PartitionWork(typeBatches, numWorkers);
     for (unsigned int w = 0; w < numWorkers; w++)
-        perWorker[w].work = std::move(partitioned[w]);
+    {
+        for (auto& item : partitioned[w])
+        {
+            if (hasCoordinationMatrix && item.second == seededExpressID)
+                continue;
+            perWorker[w].work.push_back(item);
+        }
+    }
 
     std::atomic<size_t> processedCount{0};
     std::atomic<int> lastReportedPct{-1};
@@ -982,6 +1031,8 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
                 auto wProc = ifc_shared::CreateProcessor(
                     *wLoader, schemaManager, /*coordinateToOrigin=*/false);
+                if (hasCoordinationMatrix)
+                    wProc.SetCoordinationMatrix(coordinationMatrix);
 
                 for (auto& [type, expressID] : perWorker[w].work)
                 {
@@ -1076,6 +1127,10 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     content.shrink_to_fit();
 
     model.computeBounds();
+
+    // Detect sharp edges across all meshes (cross-mesh aware).
+    ComputeSharpEdges(model);
+
     return !model.meshes.empty();
 }
 
@@ -1093,7 +1148,8 @@ struct PluginState
 
     // Appearance
     bool darkMode = true;
-    bool wireframe = false;
+    // Visual mode cycled by key G: 0=faces only, 1=faces+sharp edges, 2=wireframe, 3=faces+all edges.
+    uint8_t visMode = 0;
     bool ortho = false;
 
     // Camera
@@ -1154,6 +1210,106 @@ static void ComputeModelStatistics(PluginState* s)
     s->vertexCount = vertexCount;
     s->triangleCount = triangleCount;
     s->elementCount = elementCount;
+}
+
+// Per-mesh sharp-edge + all-edge detection.
+// Boundary edges (count==1) are included as sharp — they cover both
+// mesh-perimeter edges and cross-mesh edges (e.g. cube faces).
+// No position quantization or global map needed.
+static void ComputeSharpEdges(IFCModel& model)
+{
+    constexpr double kSharpAngleDeg = 60.0;
+    const double kSharpCos = std::cos(glm::radians(kSharpAngleDeg));
+
+    for (auto& mesh : model.meshes)
+    {
+        if (mesh.isPolyline || mesh.vertices.empty() || mesh.indices.empty())
+            continue;
+
+        size_t vertCount = mesh.vertices.size() / 6;
+        size_t triCount = mesh.indices.size() / 3;
+
+        struct EdgeInfo { glm::dvec3 normal{0,0,0}; uint32_t count = 0; bool sharp = false; };
+        std::unordered_map<uint64_t, EdgeInfo> edgeMap;
+        edgeMap.reserve(triCount * 2);
+
+        for (size_t t = 0; t < triCount; ++t)
+        {
+            uint32_t i0 = mesh.indices[t * 3 + 0];
+            uint32_t i1 = mesh.indices[t * 3 + 1];
+            uint32_t i2 = mesh.indices[t * 3 + 2];
+            if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
+                continue;
+
+            glm::dvec3 p0(mesh.vertices[i0 * 6 + 0], mesh.vertices[i0 * 6 + 1], mesh.vertices[i0 * 6 + 2]);
+            glm::dvec3 p1(mesh.vertices[i1 * 6 + 0], mesh.vertices[i1 * 6 + 1], mesh.vertices[i1 * 6 + 2]);
+            glm::dvec3 p2(mesh.vertices[i2 * 6 + 0], mesh.vertices[i2 * 6 + 1], mesh.vertices[i2 * 6 + 2]);
+            glm::dvec3 fn = glm::cross(p1 - p0, p2 - p0);
+
+            auto addEdge = [&](uint32_t a, uint32_t b)
+            {
+                uint64_t key = (static_cast<uint64_t>(std::min(a, b)) << 32)
+                             | static_cast<uint64_t>(std::max(a, b));
+                auto& e = edgeMap[key];
+                if (e.count == 0)
+                {
+                    e.normal = fn;
+                }
+                else
+                {
+                    double lenSq1 = glm::dot(e.normal, e.normal);
+                    double lenSq2 = glm::dot(fn, fn);
+                    if (lenSq1 > 1e-20 && lenSq2 > 1e-20)
+                    {
+                        double d = glm::dot(glm::normalize(e.normal),
+                                            glm::normalize(fn));
+                        if (d < kSharpCos)
+                            e.sharp = true;
+                    }
+                }
+                e.count++;
+            };
+            addEdge(i0, i1);
+            addEdge(i1, i2);
+            addEdge(i2, i0);
+        }
+
+        mesh.edgeIndices.clear();
+        mesh.allEdgeIndices.clear();
+        mesh.edgeIndices.reserve(edgeMap.size() * 2);
+        mesh.allEdgeIndices.reserve(edgeMap.size() * 2);
+
+        for (const auto& kv : edgeMap)
+        {
+            const auto& e = kv.second;
+            uint32_t a = static_cast<uint32_t>(kv.first >> 32);
+            uint32_t b = static_cast<uint32_t>(kv.first & 0xffffffffu);
+
+            // All deduplicated edges go to allEdgeIndices (visMode 3).
+            mesh.allEdgeIndices.push_back(a);
+            mesh.allEdgeIndices.push_back(b);
+
+            // Sharp edges: boundary (count==1) OR interior diverging (count>=2 && sharp).
+            if (e.count == 1 || e.sharp)
+            {
+                mesh.edgeIndices.push_back(a);
+                mesh.edgeIndices.push_back(b);
+            }
+        }
+    }
+}
+
+static uint64_t QueryWorkingSetBytes()
+{
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                             sizeof(pmc)))
+    {
+        return static_cast<uint64_t>(pmc.WorkingSetSize);
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1298,7 +1454,19 @@ static void RenderScene(HWND hwnd, PluginState* s)
         }
     }
 
-    glPolygonMode(GL_FRONT_AND_BACK, s->wireframe ? GL_LINE : GL_FILL);
+    const bool wireframe = (s->visMode == 2);
+    const bool showSharpEdges = (s->visMode == 1);
+    const bool showAllEdges = (s->visMode == 3);
+
+    glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+    if (wireframe)
+        glLineWidth(1.0f);
+    if (!wireframe)
+    {
+        // Keep filled surfaces slightly behind to reduce edge z-fighting.
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+    }
 
     // Draw meshes
     for (const auto& mesh : s->model.meshes)
@@ -1368,6 +1536,45 @@ static void RenderScene(HWND hwnd, PluginState* s)
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
         }
+    }
+
+    if (showSharpEdges || showAllEdges)
+    {
+        // Edge overlay: draw mesh edges on top of faces.
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_TEXTURE_2D);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_POLYGON_OFFSET_LINE);
+        glPolygonOffset(-1.0f, -1.0f);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glLineWidth(2.0f);
+
+        if (s->darkMode)
+            glColor4f(0.08f, 0.08f, 0.08f, 1.0f);
+        else
+            glColor4f(0.22f, 0.22f, 0.22f, 1.0f);
+
+        for (const auto& mesh : s->model.meshes)
+        {
+            if (mesh.isPolyline || mesh.vertices.empty())
+                continue;
+
+            const auto& indices = showSharpEdges ? mesh.edgeIndices : mesh.allEdgeIndices;
+            if (indices.empty())
+                continue;
+
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+            glDrawElements(GL_LINES, static_cast<GLsizei>(indices.size()),
+                           GL_UNSIGNED_INT, indices.data());
+            glDisableClientState(GL_VERTEX_ARRAY);
+        }
+
+        glDisable(GL_POLYGON_OFFSET_LINE);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_BLEND);
     }
 
     glDisable(GL_LIGHTING);
@@ -1607,7 +1814,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!s) break;
         if (wParam == 'G')
         {
-            s->wireframe = !s->wireframe;
+            s->visMode = static_cast<uint8_t>((s->visMode + 1) % 4);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -1804,6 +2011,22 @@ static bool LoadIfcGeometrySafe(const wchar_t* path, IFCModel& model, HWND listW
 static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState* s, uint32_t gen)
 {
     auto startTime = std::chrono::high_resolution_clock::now();
+    uint64_t baselineWorkingSet = QueryWorkingSetBytes();
+    std::atomic<bool> sampleWorkingSet{true};
+    uint64_t peakWorkingSet = baselineWorkingSet;
+
+    std::thread wsSampler([&]() {
+        while (sampleWorkingSet.load(std::memory_order_relaxed))
+        {
+            uint64_t ws = QueryWorkingSetBytes();
+            if (ws > peakWorkingSet)
+                peakWorkingSet = ws;
+            Sleep(20);
+        }
+        uint64_t ws = QueryWorkingSetBytes();
+        if (ws > peakWorkingSet)
+            peakWorkingSet = ws;
+    });
 
     try
     {
@@ -1818,16 +2041,15 @@ static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState*
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
     s->loadTimeMs = static_cast<double>(duration.count());
 
-    // Estimate peak memory as sum of vertex/index data loaded
-    uint64_t estimatedMemory = 0;
-    for (const auto& mesh : s->model.meshes)
-    {
-        estimatedMemory += mesh.vertices.size() * sizeof(float);
-        estimatedMemory += mesh.indices.size() * sizeof(uint32_t);
-        estimatedMemory += mesh.texCoords.size() * sizeof(float);
-        estimatedMemory += mesh.vertexColors.size() * sizeof(float);
-    }
-    s->peakMemory = estimatedMemory;
+    sampleWorkingSet.store(false, std::memory_order_relaxed);
+    if (wsSampler.joinable())
+        wsSampler.join();
+
+    // Per-load peak memory over baseline so it resets each new load.
+    if (peakWorkingSet >= baselineWorkingSet)
+        s->peakMemory = peakWorkingSet - baselineWorkingSet;
+    else
+        s->peakMemory = 0;
 
     // Try to transition 0 (running) → 2 (done).
     // If the state is already 1 (cancel), the window was destroyed and we own s.
@@ -1882,6 +2104,8 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags)
     s->loading = true;
     s->loadState.store(0);
     s->loadFailed = false;
+    s->peakMemory = 0;
+    s->loadTimeMs = 0.0;
     uint32_t gen = ++s->loadGen;
     std::wstring path(FileToLoad);
     s->loadThread = std::thread(LoadThreadProc, hwnd, std::move(path), s, gen);
@@ -1930,6 +2154,8 @@ int __stdcall ListLoadNextW(HWND ParentWin, HWND PluginWin, WCHAR* FileToLoad, i
     s->loading = true;
     s->loadState.store(0);
     s->loadFailed = false;
+    s->peakMemory = 0;
+    s->loadTimeMs = 0.0;
     s->model.clear();
     uint32_t gen = ++s->loadGen;
     std::wstring path(FileToLoad);
@@ -1952,6 +2178,12 @@ int __stdcall ListLoadNext(HWND ParentWin, HWND PluginWin, char* FileToLoad, int
 
 void __stdcall ListCloseWindow(HWND ListWin)
 {
+    auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(ListWin, GWLP_USERDATA));
+    if (s)
+    {
+        s->peakMemory = 0;
+        s->loadTimeMs = 0.0;
+    }
     DestroyWindow(ListWin);
 }
 
