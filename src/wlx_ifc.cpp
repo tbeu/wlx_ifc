@@ -1665,8 +1665,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             DrawTextW(hdc, L"Loading...", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return 0;
         }
-        if (s && s->hGLRC)
+        if (s && s->hGLRC) {
             RenderScene(hwnd, s, hdc);
+            return 0;
+        }
+        if (s && s->loadFailed) {
+            // Loading finished but no geometry was found (or GL context creation failed).
+            // Draw an explicit message so the user isn't left staring at a stale
+            // "Loading..." frame or a blank window.
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            if (s->darkMode) {
+                FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+                SetTextColor(hdc, RGB(200, 200, 200));
+            } else {
+                FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH)));
+                SetTextColor(hdc, RGB(60, 60, 60));
+            }
+            SetBkMode(hdc, TRANSPARENT);
+            DrawTextW(hdc, L"No geometry found in this IFC file.", -1, &rc,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            return 0;
+        }
         return 0;
     }
 

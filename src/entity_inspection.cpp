@@ -120,9 +120,11 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
     if (!hdc)
         return false;
 
-    const int popupW = 320;
-    const int lineH = 16;
-    const int pad = 8;
+    int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
+    double dpiScale = dpiY / 96.0;
+    const int popupW = static_cast<int>(320 * dpiScale);
+    const int lineH = static_cast<int>(16 * dpiScale);
+    const int pad = static_cast<int>(8 * dpiScale);
 
     size_t triCount = mesh.indices.size() / 3;
     size_t vertCount = mesh.vertices.size() / 6;
@@ -198,8 +200,8 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
     }
 
     // Cap popup height and indicate clipping with a final "..." line
-    int maxH = height - 24;
-    maxH = std::max(maxH, 80);
+    int maxH = height - static_cast<int>(24 * dpiScale);
+    maxH = std::max(maxH, static_cast<int>(80 * dpiScale));
     int maxVisibleLines = (maxH - 2 * pad) / lineH;
     maxVisibleLines = std::max(maxVisibleLines, 4);
     bool heightClipped = (static_cast<int>(lines.size()) > maxVisibleLines);
@@ -208,17 +210,17 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
         lines.emplace_back(L"...");
     }
 
-    int popupH = pad * 2 + static_cast<int>(lines.size()) * lineH + 4;
+    int popupH = pad * 2 + static_cast<int>(lines.size()) * lineH + static_cast<int>(4 * dpiScale);
     popupH = std::min(popupH, maxH);
 
-    int px = cursorPos.x + 16;
-    int py = cursorPos.y + 16;
+    int px = cursorPos.x + static_cast<int>(16 * dpiScale);
+    int py = cursorPos.y + static_cast<int>(16 * dpiScale);
     if (px + popupW > width)
-        px = cursorPos.x - popupW - 8;
+        px = cursorPos.x - popupW - static_cast<int>(8 * dpiScale);
     if (py + popupH > height)
-        py = cursorPos.y - popupH - 8;
-    px = std::max(px, 4);
-    py = std::max(py, 4);
+        py = cursorPos.y - popupH - static_cast<int>(8 * dpiScale);
+    px = std::max(px, static_cast<int>(4 * dpiScale));
+    py = std::max(py, static_cast<int>(4 * dpiScale));
 
     RECT popupRect = {px, py, px + popupW, py + popupH};
 
