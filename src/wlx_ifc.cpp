@@ -20,13 +20,15 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <chrono>
 #include <unordered_map>
 #include <vector>
 
 #include <glm/glm.hpp>
-#include <spdlog/spdlog.h>
+
+#include "ifc_log_sink.h"
 
 #include <mz.h>
 #include <mz_strm.h>
@@ -66,7 +68,8 @@ extern HINSTANCE g_hInst;
 static const wchar_t* WND_CLASS = L"WlxIfcGLWndClass";
 static bool g_classRegistered = false;
 static const UINT WM_IFC_LOAD_DONE = WM_APP + 1;
-static std::thread g_previewThread; // serialises preview loads — see ListGetPreviewBitmapW
+static const UINT_PTR kLogTimerId = 1; // refresh timer for the diagnostics overlay while loading
+static std::thread g_previewThread;    // serialises preview loads — see ListGetPreviewBitmapW
 
 /* ------------------------------------------------------------------ */
 /*  PNG / image loading via WIC                                       */
@@ -851,9 +854,8 @@ static bool SeedCoordinationMatrix(webifc::parsing::IfcLoader& loader, const web
 }
 
 static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listWin = nullptr) {
-    // Silence spdlog unless WLX_IFC_LOG environment variable is set
-    if (!GetEnvironmentVariableA("WLX_IFC_LOG", nullptr, 0))
-        spdlog::set_level(spdlog::level::off);
+    // Capture engine log diagnostics (warn + error) so the 'D' key can show them.
+    SetupLogCapture();
 
     model.deleteTextures();
     model.clear();
@@ -1078,6 +1080,7 @@ struct PluginState {
     size_t hoveredMeshIndex = SIZE_MAX;
     bool showPopup = false; // show property popup on hover (toggle with 'B')
     POINT cursorPos{};
+    bool showLog = false; // show diagnostics log overlay (toggle with 'D')
 };
 
 /* ------------------------------------------------------------------ */
@@ -1421,6 +1424,92 @@ static void RenderStatusBar(HWND hwnd, PluginState* s) {
     DrawTextW(hdc, buf, -1, &rightRect, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT);
 }
 
+// Render the captured engine diagnostics as a panel overlay in the top-left
+// corner. Toggled with the 'D' key.
+static void RenderLogOverlay(HWND hwnd, PluginState* s) {
+    auto logRing = GetLogRing();
+    if (!logRing)
+        return;
+
+    std::vector<std::wstring> lines = logRing->snapshot(LogRingSink::kMaxLines);
+    HDC hdc = GetDC(hwnd);
+    if (!hdc)
+        return;
+
+    auto releaseDC = gsl::finally([&]() { ReleaseDC(hwnd, hdc); });
+
+    int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
+    double dpiScale = dpiY / 96.0;
+    const int pad = static_cast<int>(8 * dpiScale);
+    const int lineH = static_cast<int>(15 * dpiScale);
+    const int headerH = static_cast<int>(22 * dpiScale);
+
+    constexpr size_t kMaxRows = 30;
+    const size_t shownStart = lines.size() > kMaxRows ? lines.size() - kMaxRows : 0;
+    const int bodyRows = static_cast<int>(lines.size() - shownStart);
+
+    int panelW = s->width;
+    int panelH = pad + headerH + bodyRows * lineH + pad;
+
+    // Panel background + border
+    RECT panelRect = {0, 0, panelW, panelH};
+    HBRUSH panelBg = CreateSolidBrush(s->darkMode ? RGB(38, 38, 38) : RGB(232, 232, 232));
+    FillRect(hdc, &panelRect, panelBg);
+    DeleteObject(panelBg);
+
+    HPEN borderPen = CreatePen(PS_SOLID, 1, s->darkMode ? RGB(120, 120, 120) : RGB(160, 160, 160));
+    HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, borderPen));
+    SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    Rectangle(hdc, 0, 0, panelW, panelH);
+    SelectObject(hdc, oldPen);
+    DeleteObject(borderPen);
+
+    auto hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    auto oldFont = static_cast<HFONT>(SelectObject(hdc, hFont));
+    auto restoreFont = gsl::finally([&]() { SelectObject(hdc, oldFont); });
+    SetBkMode(hdc, TRANSPARENT);
+
+    // Header
+    wchar_t header[128];
+    swprintf_s(header, L"Diagnostics (%zu line%s) — press D to close", lines.size(), lines.size() == 1 ? L"" : L"s");
+    RECT headerRect = {pad, pad, panelW - pad, pad + headerH};
+    SetTextColor(hdc, s->darkMode ? RGB(140, 180, 255) : RGB(0, 60, 160));
+    DrawTextW(hdc, header, -1, &headerRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    if (lines.empty()) {
+        RECT emptyRect = {pad, pad + headerH, panelW - pad, panelH - pad};
+        SetTextColor(hdc, s->darkMode ? RGB(180, 180, 180) : RGB(90, 90, 90));
+        DrawTextW(hdc, L"No warnings or errors captured.", -1, &emptyRect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    } else {
+        int y = pad + headerH;
+        for (size_t i = shownStart; i < lines.size(); i++) {
+            // Colour-code by severity prefix.
+            const std::wstring& line = lines[i];
+            COLORREF textColor = s->darkMode ? RGB(210, 210, 210) : RGB(60, 60, 60);
+            if (line.find(L"[warning]") != std::wstring::npos)
+                textColor = RGB(230, 170, 60);
+            else if (line.find(L"[error]") != std::wstring::npos)
+                textColor = RGB(230, 90, 90);
+            SetTextColor(hdc, textColor);
+
+            RECT lineRect = {pad, y, panelW - pad, y + lineH};
+            DrawTextW(hdc, line.c_str(), -1, &lineRect, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            y += lineH;
+        }
+    }
+}
+
+// Keep the diagnostics overlay live while a load is in progress: a running load only
+// repaints on demand, so we run a short timer that forces repaints while the overlay is
+// open and a file is loading. The timer is stopped as soon as loading ends or the
+// overlay is closed.
+static void UpdateLogTimer(HWND hwnd, PluginState* s) {
+    if (s->loading && s->showLog)
+        SetTimer(hwnd, kLogTimerId, 250, nullptr);
+    else
+        KillTimer(hwnd, kLogTimerId);
+}
+
 static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool skipOverlays = false) {
     wglMakeCurrent(s->hDC, s->hGLRC);
 
@@ -1555,6 +1644,9 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool
     if (!skipOverlays && s->showStatusBar)
         RenderStatusBar(hwnd, s);
 
+    if (!skipOverlays && s->showLog)
+        RenderLogOverlay(hwnd, s);
+
     if (!skipOverlays && overlayDC && s->showPopup && s->hoveredMeshIndex != SIZE_MAX &&
         s->hoveredMeshIndex < s->model.meshes.size()) {
         RenderEntityPopup(overlayDC, s->model, s->model.meshes[s->hoveredMeshIndex], s->hoveredMeshIndex, s->darkMode,
@@ -1663,6 +1755,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             SetBkMode(hdc, TRANSPARENT);
             DrawTextW(hdc, L"Loading...", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (s->showLog)
+                RenderLogOverlay(hwnd, s);
             return 0;
         }
         if (s && s->hGLRC) {
@@ -1870,8 +1964,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (wParam == 'D') {
+            s->showLog = !s->showLog;
+            UpdateLogTimer(hwnd, s);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         break;
     }
+
+    case WM_TIMER:
+        if (wParam == kLogTimerId && s) {
+            // Refresh the overlay while loading; stop the timer once loading finishes.
+            if (s->loading && s->showLog)
+                InvalidateRect(hwnd, nullptr, FALSE);
+            else
+                KillTimer(hwnd, kLogTimerId);
+        }
+        return 0;
 
     case WM_IFC_LOAD_DONE: {
         if (!s)
@@ -1885,6 +1995,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (s->loadThread.joinable())
             s->loadThread.join();
         s->loading = false;
+        UpdateLogTimer(hwnd, s);
 
         if (s->model.meshes.empty()) {
             s->loadFailed = true;
@@ -2076,6 +2187,7 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags) {
     uint32_t gen = ++s->loadGen;
     std::wstring path(FileToLoad);
     s->loadThread = std::thread(LoadThreadProc, hwnd, std::move(path), s, gen);
+    UpdateLogTimer(hwnd, s);
 
     return hwnd;
 }
@@ -2123,6 +2235,7 @@ int __stdcall ListLoadNextW([[maybe_unused]] HWND ParentWin, HWND PluginWin, WCH
     uint32_t gen = ++s->loadGen;
     std::wstring path(FileToLoad);
     s->loadThread = std::thread(LoadThreadProc, PluginWin, std::move(path), s, gen);
+    UpdateLogTimer(PluginWin, s);
 
     SetFocus(PluginWin);
     InvalidateRect(PluginWin, nullptr, FALSE);

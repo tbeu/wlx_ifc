@@ -61,7 +61,8 @@ bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir, const glm
 // Uses gluUnProject to construct a world-space ray, then tests each mesh AABB.
 // Returns the index of the closest hit mesh or SIZE_MAX if none.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY, [[maybe_unused]] int width, [[maybe_unused]] int height) {
+size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY, [[maybe_unused]] int width,
+               [[maybe_unused]] int height) {
     if (model.meshes.empty())
         return SIZE_MAX;
 
