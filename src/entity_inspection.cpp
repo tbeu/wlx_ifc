@@ -16,6 +16,8 @@
 namespace wlx_ifc {
 
 // Convert a UTF-8 encoded std::string to a Windows wide string.
+// C0/C1 control characters (e.g. from \X\hh escapes with bytes below 0xA0)
+// are dropped so they never render as glyphs in the popup.
 static std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty())
         return {};
@@ -24,6 +26,9 @@ static std::wstring Utf8ToWide(std::string_view utf8) {
         return {};
     std::wstring wide(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
+    wide.erase(std::remove_if(wide.begin(), wide.end(),
+                              [](wchar_t c) { return c < 0x20 || (c >= 0x7F && c <= 0x9F); }),
+               wide.end());
     return wide;
 }
 
