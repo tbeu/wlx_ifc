@@ -423,74 +423,101 @@ void LoadIfcProperties(const webifc::parsing::IfcLoader& loader, IFCModel& model
         IFCPropertySet pset;
         pset.name = psName;
 
-        for (uint32_t propID : propIDs) {
-            if (!loader.IsValidExpressID(propID))
-                continue;
-            uint32_t propType = loader.GetLineType(propID);
+        // Recursively walk property definitions. IfcComplexProperty is a container
+        // (Arg 0 = Name, Arg 2 = UsageName, Arg 3 = HasProperties) that nests other
+        // IfcProperty instances. Without this the whole property set would collapse
+        // to an empty list and the popup would show "PSet: Dokumente" with no children.
+        //
+        // The result is stored as a real nested tree (IFCProperty.children) so the
+        // entity-inspection popup can render it like BimVision, with one indent
+        // level per nesting depth instead of a flat "A > B > C" string.
+        std::function<IFCProperty(uint32_t, int)> ReadProperty =
+            [&](uint32_t propID, int depth) -> IFCProperty {
+                IFCProperty node;
+                if (depth > 20 || !loader.IsValidExpressID(propID))
+                    return node;
+                uint32_t propType = loader.GetLineType(propID);
 
-            if (propType == webifc::schema::IFCPROPERTYSINGLEVALUE) {
-                // Arg 0 = Name
-                loader.MoveToArgumentOffset(propID, 0);
-                std::string propName = ReadOptionalStringArg(loader);
-                if (propName.empty())
-                    propName = "Property";
+                if (propType == webifc::schema::IFCPROPERTYSINGLEVALUE) {
+                    // Arg 0 = Name
+                    loader.MoveToArgumentOffset(propID, 0);
+                    node.name = ReadOptionalStringArg(loader);
+                    if (node.name.empty())
+                        node.name = "Property";
 
-                // Arg 2 = NominalValue
-                loader.MoveToArgumentOffset(propID, 2);
-                std::string inferredUnit;
-                auto valTT = loader.GetTokenType();
-                if (valTT == webifc::parsing::IfcTokenType::LABEL) {
-                    loader.StepBack();
-                    std::string measureType(loader.GetStringArgument());
-                    inferredUnit = InferUnitFromMeasureType(measureType);
-                    // Override with the project's unit for this measure type if available
-                    std::string unitTypeName = MeasureTypeToUnitType(measureType);
-                    if (!unitTypeName.empty()) {
-                        auto puIt = model.projectUnits.find(unitTypeName);
-                        if (puIt != model.projectUnits.end())
-                            inferredUnit = puIt->second;
-                    }
+                    // Arg 2 = NominalValue
                     loader.MoveToArgumentOffset(propID, 2);
-                }
-                std::string valueStr = ReadIfcValueArg(loader);
+                    std::string inferredUnit;
+                    auto valTT = loader.GetTokenType();
+                    if (valTT == webifc::parsing::IfcTokenType::LABEL) {
+                        loader.StepBack();
+                        std::string measureType(loader.GetStringArgument());
+                        inferredUnit = InferUnitFromMeasureType(measureType);
+                        // Override with the project's unit for this measure type if available
+                        std::string unitTypeName = MeasureTypeToUnitType(measureType);
+                        if (!unitTypeName.empty()) {
+                            auto puIt = model.projectUnits.find(unitTypeName);
+                            if (puIt != model.projectUnits.end())
+                                inferredUnit = puIt->second;
+                        }
+                        loader.MoveToArgumentOffset(propID, 2);
+                    }
+                    node.value = ReadIfcValueArg(loader);
 
-                // Arg 3 = Unit (optional ref)
-                loader.MoveToArgumentOffset(propID, 3);
-                std::string unit;
-                auto unitTT = loader.GetTokenType();
-                if (unitTT == webifc::parsing::IfcTokenType::REF) {
-                    loader.StepBack();
-                    uint32_t unitID = loader.GetRefArgument();
-                    auto uIt = model.unitMap.find(unitID);
-                    if (uIt != model.unitMap.end()) {
-                        unit = uIt->second;
-                    } else {
-                        unit = "*";
+                    // Arg 3 = Unit (optional ref)
+                    loader.MoveToArgumentOffset(propID, 3);
+                    auto unitTT = loader.GetTokenType();
+                    if (unitTT == webifc::parsing::IfcTokenType::REF) {
+                        loader.StepBack();
+                        uint32_t unitID = loader.GetRefArgument();
+                        auto uIt = model.unitMap.find(unitID);
+                        if (uIt != model.unitMap.end()) {
+                            node.unit = uIt->second;
+                        } else {
+                            node.unit = "*";
+                        }
+                    }
+                    if (node.unit.empty() && !inferredUnit.empty())
+                        node.unit = inferredUnit;
+                } else if (propType == webifc::schema::IFCPROPERTYENUMERATEDVALUE) {
+                    loader.MoveToArgumentOffset(propID, 0);
+                    node.name = ReadOptionalStringArg(loader);
+                    if (node.name.empty())
+                        node.name = "Property";
+                    node.value = "(enumerated)";
+                } else if (propType == webifc::schema::IFCPROPERTYBOUNDEDVALUE) {
+                    loader.MoveToArgumentOffset(propID, 0);
+                    node.name = ReadOptionalStringArg(loader);
+                    if (node.name.empty())
+                        node.name = "Property";
+                    node.value = "(bounded)";
+                } else if (propType == webifc::schema::IFCPROPERTYLISTVALUE) {
+                    loader.MoveToArgumentOffset(propID, 0);
+                    node.name = ReadOptionalStringArg(loader);
+                    if (node.name.empty())
+                        node.name = "Property";
+                    node.value = "(list)";
+                } else if (propType == webifc::schema::IFCCOMPLEXPROPERTY) {
+                    // Arg 0 = Name, Arg 2 = UsageName, Arg 3 = HasProperties (set of refs)
+                    loader.MoveToArgumentOffset(propID, 0);
+                    node.name = ReadOptionalStringArg(loader);
+                    if (node.name.empty())
+                        node.name = "ComplexProperty";
+
+                    loader.MoveToArgumentOffset(propID, 3);
+                    auto nestedOffsets = loader.GetSetArgument();
+                    for (uint32_t off : nestedOffsets) {
+                        if (loader.GetTokenType(off) != webifc::parsing::IfcTokenType::REF)
+                            continue;
+                        uint32_t nestedID = loader.GetRefArgument(off);
+                        node.children.push_back(ReadProperty(nestedID, depth + 1));
                     }
                 }
-                if (unit.empty() && !inferredUnit.empty())
-                    unit = inferredUnit;
+                return node;
+            };
 
-                pset.properties.push_back({propName, valueStr, unit});
-            } else if (propType == webifc::schema::IFCPROPERTYENUMERATEDVALUE) {
-                loader.MoveToArgumentOffset(propID, 0);
-                std::string propName = ReadOptionalStringArg(loader);
-                if (propName.empty())
-                    propName = "Property";
-                pset.properties.push_back({propName, "(enumerated)", {}});
-            } else if (propType == webifc::schema::IFCPROPERTYBOUNDEDVALUE) {
-                loader.MoveToArgumentOffset(propID, 0);
-                std::string propName = ReadOptionalStringArg(loader);
-                if (propName.empty())
-                    propName = "Property";
-                pset.properties.push_back({propName, "(bounded)", {}});
-            } else if (propType == webifc::schema::IFCPROPERTYLISTVALUE) {
-                loader.MoveToArgumentOffset(propID, 0);
-                std::string propName = ReadOptionalStringArg(loader);
-                if (propName.empty())
-                    propName = "Property";
-                pset.properties.push_back({propName, "(list)", {}});
-            }
+        for (uint32_t propID : propIDs) {
+            pset.properties.push_back(ReadProperty(propID, 0));
         }
 
         // Attach the parsed property set to every related element

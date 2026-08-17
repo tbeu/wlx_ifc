@@ -40,6 +40,9 @@ struct IFCProperty {
     std::string name;
     std::string value;
     std::string unit;
+    // Nested complex property children (empty for leaf values). When non-empty
+    // this node is a container and value/unit are ignored.
+    std::vector<IFCProperty> children;
 };
 
 struct IFCPropertySet {

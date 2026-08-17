@@ -128,9 +128,9 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
 
     int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
     double dpiScale = dpiY / 96.0;
-    const int popupW = static_cast<int>(320 * dpiScale);
     const int lineH = static_cast<int>(16 * dpiScale);
     const int pad = static_cast<int>(8 * dpiScale);
+    const int minPopupW = static_cast<int>(320 * dpiScale);
 
     size_t triCount = mesh.indices.size() / 3;
     size_t vertCount = mesh.vertices.size() / 6;
@@ -159,12 +159,20 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
         // IFC property sets
         auto it = model.elementProperties.find(mesh.expressID);
         if (it != model.elementProperties.end() && !it->second.empty()) {
-            // Count total properties and limit what we display
+            // Count total leaf properties and limit what we display
             size_t totalProps = 0;
-            for (const auto& pset : it->second) {
-                // cppcheck-suppress useStlAlgorithm
-                totalProps += pset.properties.size();
-            }
+            std::function<void(const IFCProperty&)> countLeaves = [&](const IFCProperty& p) {
+                if (p.children.empty()) {
+                    totalProps++;
+                } else {
+                    for (const auto& c : p.children)
+                        countLeaves(c);
+                }
+            };
+            for (const auto& pset : it->second)
+                for (const auto& p : pset.properties)
+                    countLeaves(p);
+
             const size_t maxProperties = 80;
             size_t shownProps = 0;
             bool truncated = false;
@@ -178,23 +186,46 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
                 swprintf_s(buf.data(), buf.size(), L"PSet: %s", psetName.c_str());
                 lines.emplace_back(buf.data());
 
-                for (const auto& prop : pset.properties) {
-                    if (shownProps >= maxProperties) {
-                        truncated = true;
-                        break;
-                    }
-                    shownProps++;
+                // Walk the property tree depth-first, rendering one indent level per
+                // nesting depth (like BimVision) instead of a flat "A > B > C" string.
+                std::function<void(const IFCProperty&, int)> renderProp =
+                    [&](const IFCProperty& p, int depth) {
+                        if (truncated)
+                            return;
+                        if (p.children.empty()) {
+                            if (shownProps >= maxProperties) {
+                                truncated = true;
+                                return;
+                            }
+                            shownProps++;
 
-                    std::wstring pname = Utf8ToWide(prop.name);
-                    std::wstring pval = Utf8ToWide(prop.value);
-                    std::wstring punit = Utf8ToWide(prop.unit);
-                    if (!punit.empty()) {
-                        swprintf_s(buf.data(), buf.size(), L"  %s: %s %s", pname.c_str(), pval.c_str(), punit.c_str());
-                    } else {
-                        swprintf_s(buf.data(), buf.size(), L"  %s: %s", pname.c_str(), pval.c_str());
-                    }
-                    lines.emplace_back(buf.data());
-                }
+                            std::wstring pname = Utf8ToWide(p.name);
+                            std::wstring pval = Utf8ToWide(p.value);
+                            std::wstring punit = Utf8ToWide(p.unit);
+                            // 2 spaces per indent level, plus 2 base indent
+                            std::wstring indent(depth * 2 + 2, L' ');
+                            if (!punit.empty()) {
+                                swprintf_s(buf.data(), buf.size(), L"%s%s: %s %s", indent.c_str(), pname.c_str(),
+                                           pval.c_str(), punit.c_str());
+                            } else {
+                                swprintf_s(buf.data(), buf.size(), L"%s%s: %s", indent.c_str(), pname.c_str(),
+                                           pval.c_str());
+                            }
+                            lines.emplace_back(buf.data());
+                        } else {
+                            // Container node: render its own name as a header line,
+                            // then recurse into the children.
+                            std::wstring pname = Utf8ToWide(p.name);
+                            std::wstring indent(depth * 2 + 2, L' ');
+                            swprintf_s(buf.data(), buf.size(), L"%s%s", indent.c_str(), pname.c_str());
+                            lines.emplace_back(buf.data());
+                            for (const auto& c : p.children)
+                                renderProp(c, depth + 1);
+                        }
+                    };
+
+                for (const auto& p : pset.properties)
+                    renderProp(p, 0);
             }
 
             if (truncated) {
@@ -215,6 +246,23 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
         lines.resize(static_cast<size_t>(maxVisibleLines) - 1);
         lines.emplace_back(L"...");
     }
+
+    // Dynamically size the popup width to the widest line, but keep a usable
+    // minimum and never overflow the viewport (leaving a small margin).
+    auto hFont0 = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    auto oldFont0 = (HFONT)SelectObject(hdc, hFont0);
+    int maxTextW = 0;
+    for (const auto& line : lines) {
+        SIZE sz;
+        GetTextExtentPointW(hdc, line.c_str(), static_cast<int>(line.size()), &sz);
+        if (sz.cx > maxTextW)
+            maxTextW = sz.cx;
+    }
+    SelectObject(hdc, oldFont0);
+
+    const int margin = static_cast<int>(16 * dpiScale);
+    int popupW = std::max(minPopupW, maxTextW + 2 * pad + static_cast<int>(4 * dpiScale));
+    popupW = std::min(popupW, std::max(minPopupW, width - 2 * margin));
 
     int popupH = pad * 2 + static_cast<int>(lines.size()) * lineH + static_cast<int>(4 * dpiScale);
     popupH = std::min(popupH, maxH);
