@@ -8,7 +8,7 @@ include(FetchContent)
 # and all FetchContent dependencies (GLM, spdlog, earcut, CDT, etc.)
 FetchContent_Declare(engine_web_ifc
     GIT_REPOSITORY https://github.com/thbeu/engine_web-ifc.git
-    GIT_TAG        1b93d41b0fdf0261f4d19392f6e23e9f9f6737eb
+    GIT_TAG        82747a5be85e960471eee5f4404b66b439116315
     SOURCE_SUBDIR  src/cpp
 )
 # web-ifc-test uses C++17 string_view literals in a way that is not accepted by
