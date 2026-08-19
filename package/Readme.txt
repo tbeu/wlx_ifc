@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.1.0.0 for Total Commander
+IFC Viewer plugin 1.2.0.0 for Total Commander
 ===============================================
 
  * License:
@@ -40,13 +40,21 @@ Features:
  o Texture support (IfcImageTexture, IfcBlobTexture, IfcPixelTexture)
  o Mouse interaction: left-drag to rotate, right-drag to pan, wheel to zoom
  o Double-click to reset the view
- o Keyboard shortcuts for toggling view modes (G), projections (O),
-   properties overlay (B) and status bar (S)
+ o Keyboard shortcuts for toggling diagnostics (D), view modes (G),
+   projections (O), properties overlay (B) and status bar (S)
 
 
  * ChangeLog:
 -------------
 
+ o Version 1.2.0.0 (19.08.2026)
+   - added diagnostics overlay (press D)
+    - fixed property extraction for IfcComplexProperty
+    - fixed engine_web-ifc:
+      - geometry: #1922, #1995, #2090, #2097, #2098
+      - curves: #2083 (missing triangles in BSpline surface with knots)
+      - boolean void operations: #1206, #1932 (missing triangles)
+      - text/string parsing: #986 (special-character decoding)
  o Version 1.1.0.0 (06.07.2026)
    - added entity properties overlay (press B)
    - added status bar with element/vertex/triangle count and memory usage (press S)
