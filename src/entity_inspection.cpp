@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -26,8 +27,7 @@ static std::wstring Utf8ToWide(std::string_view utf8) {
         return {};
     std::wstring wide(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), len);
-    wide.erase(std::remove_if(wide.begin(), wide.end(),
-                              [](wchar_t c) { return c < 0x20 || (c >= 0x7F && c <= 0x9F); }),
+    wide.erase(std::remove_if(wide.begin(), wide.end(), [](wchar_t c) { return c < 0x20 || (c >= 0x7F && c <= 0x9F); }),
                wide.end());
     return wide;
 }
@@ -118,49 +118,56 @@ size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY, 
     return bestIdx;
 }
 
-// Render the entity property popup overlay at the cursor position.
-// Returns true if anything was drawn.
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex, bool darkMode,
-                       const POINT& cursorPos, int width, int height) {
-    if (!hdc)
-        return false;
+// Build the property lines for an entity, shared by the popup overlay and the
+// clipboard export. maxProperties limits how many leaf properties are shown
+// (negative = unlimited, used for the clipboard export).
+static void BuildEntityLines(const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex, int maxProperties,
+                             std::vector<std::wstring>& lines) {
+    std::array<wchar_t, 256> buf;
 
-    int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
-    double dpiScale = dpiY / 96.0;
-    const int lineH = static_cast<int>(16 * dpiScale);
-    const int pad = static_cast<int>(8 * dpiScale);
-    const int minPopupW = static_cast<int>(320 * dpiScale);
+    swprintf_s(buf.data(), buf.size(), L"%hs (#%u)", mesh.elementType.c_str(), mesh.expressID);
+    lines.emplace_back(buf.data());
+
+    // IFC identity: Name, compressed GUID and the original 128-bit UUID
+    auto idIt = model.elementIdentities.find(mesh.expressID);
+    if (idIt != model.elementIdentities.end()) {
+        const IFCIdentity& ident = idIt->second;
+        if (!ident.name.empty())
+            lines.emplace_back(L"Name: " + Utf8ToWide(ident.name));
+        if (!ident.globalId.empty())
+            lines.emplace_back(L"IFC GUID: " + Utf8ToWide(ident.globalId));
+        if (!ident.originalGuid.empty())
+            lines.emplace_back(L"Original GUID: " + Utf8ToWide(ident.originalGuid));
+    }
 
     size_t triCount = mesh.indices.size() / 3;
     size_t vertCount = mesh.vertices.size() / 6;
     bool hasVCol = !mesh.vertexColors.empty();
 
-    // Collect property lines to display
-    std::vector<std::wstring> lines;
-    {
-        std::array<wchar_t, 256> buf;
-        swprintf_s(buf.data(), buf.size(), L"%hs (#%u)", mesh.elementType.c_str(), mesh.expressID);
-        lines.emplace_back(buf.data());
+    if (mesh.isPolyline) {
+        swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu", vertCount,
+                   meshIndex + 1, model.meshes.size());
+    } else {
+        swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu", triCount,
+                   vertCount, meshIndex + 1, model.meshes.size());
+    }
+    lines.emplace_back(buf.data());
 
-        if (mesh.isPolyline) {
-            swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu", vertCount,
-                       meshIndex + 1, model.meshes.size());
-        } else {
-            swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu", triCount,
-                       vertCount, meshIndex + 1, model.meshes.size());
-        }
-        lines.emplace_back(buf.data());
+    swprintf_s(buf.data(), buf.size(), L"Color: (%.2f, %.2f, %.2f, %.2f)%s", mesh.color[0], mesh.color[1],
+               mesh.color[2], mesh.color[3], hasVCol ? L" + per-vertex" : L"");
+    lines.emplace_back(buf.data());
 
-        swprintf_s(buf.data(), buf.size(), L"Color: (%.2f, %.2f, %.2f, %.2f)%s", mesh.color[0], mesh.color[1],
-                   mesh.color[2], mesh.color[3], hasVCol ? L" + per-vertex" : L"");
-        lines.emplace_back(buf.data());
+    // IFC property sets
+    auto it = model.elementProperties.find(mesh.expressID);
+    if (it != model.elementProperties.end() && !it->second.empty()) {
+        lines.emplace_back(L"---");
 
-        // IFC property sets
-        auto it = model.elementProperties.find(mesh.expressID);
-        if (it != model.elementProperties.end() && !it->second.empty()) {
-            // Count total leaf properties and limit what we display
-            size_t totalProps = 0;
+        size_t shownProps = 0;
+        size_t totalProps = 0;
+        bool truncated = false;
+
+        if (maxProperties >= 0) {
+            // Count total leaf properties for the truncation hint
             std::function<void(const IFCProperty&)> countLeaves = [&](const IFCProperty& p) {
                 if (p.children.empty()) {
                     totalProps++;
@@ -172,80 +179,89 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
             for (const auto& pset : it->second)
                 for (const auto& p : pset.properties)
                     countLeaves(p);
+        }
 
-            const size_t maxProperties = 80;
-            size_t shownProps = 0;
-            bool truncated = false;
+        for (const auto& pset : it->second) {
+            if (truncated)
+                break;
 
-            lines.emplace_back(L"---");
-            for (const auto& pset : it->second) {
+            lines.emplace_back(L"PSet: " + Utf8ToWide(pset.name));
+
+            // Walk the property tree depth-first, rendering one indent level per
+            // nesting depth (like BimVision) instead of a flat "A > B > C" string.
+            std::function<void(const IFCProperty&, int)> renderProp = [&](const IFCProperty& p, int depth) {
                 if (truncated)
-                    break;
+                    return;
+                if (p.children.empty()) {
+                    if (maxProperties >= 0 && shownProps >= static_cast<size_t>(maxProperties)) {
+                        truncated = true;
+                        return;
+                    }
+                    shownProps++;
 
-                std::wstring psetName = Utf8ToWide(pset.name);
-                swprintf_s(buf.data(), buf.size(), L"PSet: %s", psetName.c_str());
-                lines.emplace_back(buf.data());
+                    std::wstring pname = Utf8ToWide(p.name);
+                    std::wstring pval = Utf8ToWide(p.value);
+                    std::wstring punit = Utf8ToWide(p.unit);
+                    // 2 spaces per indent level, plus 2 base indent
+                    std::wstring indent(static_cast<size_t>(depth) * 2 + 2, L' ');
+                    std::wstring line = indent + pname + L": " + pval;
+                    if (!punit.empty())
+                        line += L" " + punit;
+                    lines.push_back(std::move(line));
+                } else {
+                    // Container node: render its own name as a header line,
+                    // then recurse into the children.
+                    std::wstring pname = Utf8ToWide(p.name);
+                    std::wstring indent(static_cast<size_t>(depth) * 2 + 2, L' ');
+                    lines.push_back(indent + pname);
+                    for (const auto& c : p.children)
+                        renderProp(c, depth + 1);
+                }
+            };
 
-                // Walk the property tree depth-first, rendering one indent level per
-                // nesting depth (like BimVision) instead of a flat "A > B > C" string.
-                std::function<void(const IFCProperty&, int)> renderProp =
-                    [&](const IFCProperty& p, int depth) {
-                        if (truncated)
-                            return;
-                        if (p.children.empty()) {
-                            if (shownProps >= maxProperties) {
-                                truncated = true;
-                                return;
-                            }
-                            shownProps++;
+            for (const auto& p : pset.properties)
+                renderProp(p, 0);
+        }
 
-                            std::wstring pname = Utf8ToWide(p.name);
-                            std::wstring pval = Utf8ToWide(p.value);
-                            std::wstring punit = Utf8ToWide(p.unit);
-                            // 2 spaces per indent level, plus 2 base indent
-                            std::wstring indent(depth * 2 + 2, L' ');
-                            if (!punit.empty()) {
-                                swprintf_s(buf.data(), buf.size(), L"%s%s: %s %s", indent.c_str(), pname.c_str(),
-                                           pval.c_str(), punit.c_str());
-                            } else {
-                                swprintf_s(buf.data(), buf.size(), L"%s%s: %s", indent.c_str(), pname.c_str(),
-                                           pval.c_str());
-                            }
-                            lines.emplace_back(buf.data());
-                        } else {
-                            // Container node: render its own name as a header line,
-                            // then recurse into the children.
-                            std::wstring pname = Utf8ToWide(p.name);
-                            std::wstring indent(depth * 2 + 2, L' ');
-                            swprintf_s(buf.data(), buf.size(), L"%s%s", indent.c_str(), pname.c_str());
-                            lines.emplace_back(buf.data());
-                            for (const auto& c : p.children)
-                                renderProp(c, depth + 1);
-                        }
-                    };
-
-                for (const auto& p : pset.properties)
-                    renderProp(p, 0);
-            }
-
-            if (truncated) {
-                size_t remaining = totalProps - shownProps;
-                swprintf_s(buf.data(), buf.size(), L"... and %zu more", remaining);
-                lines.emplace_back(buf.data());
-            }
+        if (truncated) {
+            size_t remaining = totalProps - shownProps;
+            swprintf_s(buf.data(), buf.size(), L"... and %zu more", remaining);
+            lines.emplace_back(buf.data());
         }
     }
+}
 
-    // Cap popup height and indicate clipping with a final "..." line
+// Render the entity property popup overlay at the cursor position.
+// Returns true if anything was drawn.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex, bool darkMode,
+                       const POINT& cursorPos, int width, int height, bool copyFlash) {
+    if (!hdc)
+        return false;
+
+    int dpiY = GetDeviceCaps(hdc, LOGPIXELSY);
+    double dpiScale = dpiY / 96.0;
+    const int lineH = static_cast<int>(16 * dpiScale);
+    const int pad = static_cast<int>(8 * dpiScale);
+    const int minPopupW = static_cast<int>(320 * dpiScale);
+
+    // Collect property lines to display
+    std::vector<std::wstring> lines;
+    BuildEntityLines(model, mesh, meshIndex, /*maxProperties=*/80, lines);
+
+    // Cap popup height and indicate clipping with a "..." line. The last line
+    // is reserved for the clipboard hint so it always stays visible.
     int maxH = height - static_cast<int>(24 * dpiScale);
     maxH = std::max(maxH, static_cast<int>(80 * dpiScale));
     int maxVisibleLines = (maxH - 2 * pad) / lineH;
     maxVisibleLines = std::max(maxVisibleLines, 4);
-    bool heightClipped = (static_cast<int>(lines.size()) > maxVisibleLines);
+    const int contentBudget = maxVisibleLines - 1;
+    bool heightClipped = static_cast<int>(lines.size()) > contentBudget;
     if (heightClipped) {
-        lines.resize(static_cast<size_t>(maxVisibleLines) - 1);
+        lines.resize(static_cast<size_t>(contentBudget) - 1);
         lines.emplace_back(L"...");
     }
+    lines.emplace_back(copyFlash ? L"Properties copied to clipboard" : L"C: Copy full properties");
 
     // Dynamically size the popup width to the widest line, but keep a usable
     // minimum and never overflow the viewport (leaving a small margin).
@@ -294,17 +310,66 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
     auto oldFont = (HFONT)SelectObject(hdc, hFont);
     auto restoreFont = gsl::finally([&]() { SelectObject(hdc, oldFont); });
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, darkMode ? RGB(220, 220, 220) : RGB(30, 30, 30));
 
     RECT textRect = {px + pad, py + pad, px + popupW - pad, py + popupH - pad};
-    for (const auto& line : lines) {
+    for (size_t i = 0; i < lines.size(); i++) {
         if (textRect.top + lineH > popupRect.bottom - pad)
             break;
-        DrawTextW(hdc, line.c_str(), static_cast<int>(line.size()), &textRect,
+        // Render the clipboard hint line dimmed
+        SetTextColor(hdc, i + 1 == lines.size() ? (darkMode ? RGB(130, 130, 130) : RGB(120, 120, 120))
+                                                : (darkMode ? RGB(220, 220, 220) : RGB(30, 30, 30)));
+        DrawTextW(hdc, lines[i].c_str(), static_cast<int>(lines[i].size()), &textRect,
                   DT_TOP | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         textRect.top += lineH;
     }
 
+    return true;
+}
+
+// Build the full, untruncated plain-text representation of an entity's
+// properties for the clipboard.
+static std::wstring BuildEntityPropertiesText(const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex) {
+    std::vector<std::wstring> lines;
+    BuildEntityLines(model, mesh, meshIndex, /*maxProperties=*/-1, lines);
+    std::wstring text;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (i)
+            text += L"\r\n";
+        text += lines[i];
+    }
+    return text;
+}
+
+// Copy the full property text of an entity to the Windows clipboard
+// (CF_UNICODETEXT). Returns true on success.
+bool CopyEntityPropertiesToClipboard(HWND hwnd, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex) {
+    std::wstring text = BuildEntityPropertiesText(model, mesh, meshIndex);
+    if (text.empty())
+        return false;
+
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem)
+        return false;
+    void* pMem = GlobalLock(hMem);
+    if (!pMem) {
+        GlobalFree(hMem);
+        return false;
+    }
+    memcpy(pMem, text.c_str(), bytes);
+    GlobalUnlock(hMem);
+
+    if (!OpenClipboard(hwnd)) {
+        GlobalFree(hMem);
+        return false;
+    }
+    EmptyClipboard();
+    HANDLE hRes = SetClipboardData(CF_UNICODETEXT, hMem);
+    CloseClipboard();
+    if (!hRes) {
+        GlobalFree(hMem);
+        return false;
+    }
     return true;
 }
 

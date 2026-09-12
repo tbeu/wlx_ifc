@@ -50,9 +50,18 @@ struct IFCPropertySet {
     std::vector<IFCProperty> properties;
 };
 
+// IFC identity attributes of an element (IfcRoot-derived): the element Name,
+// the compressed GlobalId and the expanded original 128-bit UUID.
+struct IFCIdentity {
+    std::string name;
+    std::string globalId;     // 22-character compressed IFC GUID
+    std::string originalGuid; // expanded 128-bit UUID (36 chars incl. hyphens)
+};
+
 struct IFCModel {
     std::vector<IFCModelMesh> meshes;
     std::unordered_map<uint32_t, std::vector<IFCPropertySet>> elementProperties;
+    std::unordered_map<uint32_t, IFCIdentity> elementIdentities;
     std::unordered_map<uint32_t, std::string> unitMap;         // expressID -> display unit
     std::unordered_map<std::string, std::string> projectUnits; // UnitType -> display unit
     glm::dvec3 bboxMin{1e30};
@@ -63,6 +72,7 @@ struct IFCModel {
     void clear() {
         meshes.clear();
         elementProperties.clear();
+        elementIdentities.clear();
         unitMap.clear();
         projectUnits.clear();
         bboxMin = glm::dvec3(1e30);

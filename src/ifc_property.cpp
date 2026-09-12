@@ -431,90 +431,89 @@ void LoadIfcProperties(const webifc::parsing::IfcLoader& loader, IFCModel& model
         // The result is stored as a real nested tree (IFCProperty.children) so the
         // entity-inspection popup can render it like BimVision, with one indent
         // level per nesting depth instead of a flat "A > B > C" string.
-        std::function<IFCProperty(uint32_t, int)> ReadProperty =
-            [&](uint32_t propID, int depth) -> IFCProperty {
-                IFCProperty node;
-                if (depth > 20 || !loader.IsValidExpressID(propID))
-                    return node;
-                uint32_t propType = loader.GetLineType(propID);
+        std::function<IFCProperty(uint32_t, int)> ReadProperty = [&](uint32_t propID, int depth) -> IFCProperty {
+            IFCProperty node;
+            if (depth > 20 || !loader.IsValidExpressID(propID))
+                return node;
+            uint32_t propType = loader.GetLineType(propID);
 
-                if (propType == webifc::schema::IFCPROPERTYSINGLEVALUE) {
-                    // Arg 0 = Name
-                    loader.MoveToArgumentOffset(propID, 0);
-                    node.name = ReadOptionalStringArg(loader);
-                    if (node.name.empty())
-                        node.name = "Property";
+            if (propType == webifc::schema::IFCPROPERTYSINGLEVALUE) {
+                // Arg 0 = Name
+                loader.MoveToArgumentOffset(propID, 0);
+                node.name = ReadOptionalStringArg(loader);
+                if (node.name.empty())
+                    node.name = "Property";
 
-                    // Arg 2 = NominalValue
+                // Arg 2 = NominalValue
+                loader.MoveToArgumentOffset(propID, 2);
+                std::string inferredUnit;
+                auto valTT = loader.GetTokenType();
+                if (valTT == webifc::parsing::IfcTokenType::LABEL) {
+                    loader.StepBack();
+                    std::string measureType(loader.GetStringArgument());
+                    inferredUnit = InferUnitFromMeasureType(measureType);
+                    // Override with the project's unit for this measure type if available
+                    std::string unitTypeName = MeasureTypeToUnitType(measureType);
+                    if (!unitTypeName.empty()) {
+                        auto puIt = model.projectUnits.find(unitTypeName);
+                        if (puIt != model.projectUnits.end())
+                            inferredUnit = puIt->second;
+                    }
                     loader.MoveToArgumentOffset(propID, 2);
-                    std::string inferredUnit;
-                    auto valTT = loader.GetTokenType();
-                    if (valTT == webifc::parsing::IfcTokenType::LABEL) {
-                        loader.StepBack();
-                        std::string measureType(loader.GetStringArgument());
-                        inferredUnit = InferUnitFromMeasureType(measureType);
-                        // Override with the project's unit for this measure type if available
-                        std::string unitTypeName = MeasureTypeToUnitType(measureType);
-                        if (!unitTypeName.empty()) {
-                            auto puIt = model.projectUnits.find(unitTypeName);
-                            if (puIt != model.projectUnits.end())
-                                inferredUnit = puIt->second;
-                        }
-                        loader.MoveToArgumentOffset(propID, 2);
-                    }
-                    node.value = ReadIfcValueArg(loader);
+                }
+                node.value = ReadIfcValueArg(loader);
 
-                    // Arg 3 = Unit (optional ref)
-                    loader.MoveToArgumentOffset(propID, 3);
-                    auto unitTT = loader.GetTokenType();
-                    if (unitTT == webifc::parsing::IfcTokenType::REF) {
-                        loader.StepBack();
-                        uint32_t unitID = loader.GetRefArgument();
-                        auto uIt = model.unitMap.find(unitID);
-                        if (uIt != model.unitMap.end()) {
-                            node.unit = uIt->second;
-                        } else {
-                            node.unit = "*";
-                        }
-                    }
-                    if (node.unit.empty() && !inferredUnit.empty())
-                        node.unit = inferredUnit;
-                } else if (propType == webifc::schema::IFCPROPERTYENUMERATEDVALUE) {
-                    loader.MoveToArgumentOffset(propID, 0);
-                    node.name = ReadOptionalStringArg(loader);
-                    if (node.name.empty())
-                        node.name = "Property";
-                    node.value = "(enumerated)";
-                } else if (propType == webifc::schema::IFCPROPERTYBOUNDEDVALUE) {
-                    loader.MoveToArgumentOffset(propID, 0);
-                    node.name = ReadOptionalStringArg(loader);
-                    if (node.name.empty())
-                        node.name = "Property";
-                    node.value = "(bounded)";
-                } else if (propType == webifc::schema::IFCPROPERTYLISTVALUE) {
-                    loader.MoveToArgumentOffset(propID, 0);
-                    node.name = ReadOptionalStringArg(loader);
-                    if (node.name.empty())
-                        node.name = "Property";
-                    node.value = "(list)";
-                } else if (propType == webifc::schema::IFCCOMPLEXPROPERTY) {
-                    // Arg 0 = Name, Arg 2 = UsageName, Arg 3 = HasProperties (set of refs)
-                    loader.MoveToArgumentOffset(propID, 0);
-                    node.name = ReadOptionalStringArg(loader);
-                    if (node.name.empty())
-                        node.name = "ComplexProperty";
-
-                    loader.MoveToArgumentOffset(propID, 3);
-                    auto nestedOffsets = loader.GetSetArgument();
-                    for (uint32_t off : nestedOffsets) {
-                        if (loader.GetTokenType(off) != webifc::parsing::IfcTokenType::REF)
-                            continue;
-                        uint32_t nestedID = loader.GetRefArgument(off);
-                        node.children.push_back(ReadProperty(nestedID, depth + 1));
+                // Arg 3 = Unit (optional ref)
+                loader.MoveToArgumentOffset(propID, 3);
+                auto unitTT = loader.GetTokenType();
+                if (unitTT == webifc::parsing::IfcTokenType::REF) {
+                    loader.StepBack();
+                    uint32_t unitID = loader.GetRefArgument();
+                    auto uIt = model.unitMap.find(unitID);
+                    if (uIt != model.unitMap.end()) {
+                        node.unit = uIt->second;
+                    } else {
+                        node.unit = "*";
                     }
                 }
-                return node;
-            };
+                if (node.unit.empty() && !inferredUnit.empty())
+                    node.unit = inferredUnit;
+            } else if (propType == webifc::schema::IFCPROPERTYENUMERATEDVALUE) {
+                loader.MoveToArgumentOffset(propID, 0);
+                node.name = ReadOptionalStringArg(loader);
+                if (node.name.empty())
+                    node.name = "Property";
+                node.value = "(enumerated)";
+            } else if (propType == webifc::schema::IFCPROPERTYBOUNDEDVALUE) {
+                loader.MoveToArgumentOffset(propID, 0);
+                node.name = ReadOptionalStringArg(loader);
+                if (node.name.empty())
+                    node.name = "Property";
+                node.value = "(bounded)";
+            } else if (propType == webifc::schema::IFCPROPERTYLISTVALUE) {
+                loader.MoveToArgumentOffset(propID, 0);
+                node.name = ReadOptionalStringArg(loader);
+                if (node.name.empty())
+                    node.name = "Property";
+                node.value = "(list)";
+            } else if (propType == webifc::schema::IFCCOMPLEXPROPERTY) {
+                // Arg 0 = Name, Arg 2 = UsageName, Arg 3 = HasProperties (set of refs)
+                loader.MoveToArgumentOffset(propID, 0);
+                node.name = ReadOptionalStringArg(loader);
+                if (node.name.empty())
+                    node.name = "ComplexProperty";
+
+                loader.MoveToArgumentOffset(propID, 3);
+                auto nestedOffsets = loader.GetSetArgument();
+                for (uint32_t off : nestedOffsets) {
+                    if (loader.GetTokenType(off) != webifc::parsing::IfcTokenType::REF)
+                        continue;
+                    uint32_t nestedID = loader.GetRefArgument(off);
+                    node.children.push_back(ReadProperty(nestedID, depth + 1));
+                }
+            }
+            return node;
+        };
 
         for (uint32_t propID : propIDs) {
             pset.properties.push_back(ReadProperty(propID, 0));
@@ -524,6 +523,88 @@ void LoadIfcProperties(const webifc::parsing::IfcLoader& loader, IFCModel& model
         for (uint32_t elemID : relatedObjects) {
             model.elementProperties[elemID].push_back(pset);
         }
+    }
+}
+
+// Expand a compressed 22-character IFC GUID (6 bits per character, 132 bits
+// with 4 leading padding bits) into the original 128-bit UUID string
+// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx". Returns an empty string if the
+// input is not a valid compressed GUID.
+static std::string ExpandIfcGuid(std::string_view guid) {
+    static constexpr char kBase16[] = "0123456789ABCDEF";
+    auto base64Value = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A' + 10;
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 36;
+        if (c == '_')
+            return 62;
+        if (c == '$')
+            return 63;
+        return -1;
+    };
+
+    if (guid.size() != 22)
+        return {};
+
+    // Each pair of characters (12 bits) expands to 3 hex digits, yielding
+    // 33 hex digits in total. The first digit is the 4-bit zero padding, so
+    // the original UUID is the remaining 32 hex digits.
+    char hex[34];
+    int oi = 0;
+    for (size_t i = 0; i < 22; i += 2) {
+        int hi = base64Value(guid[i]);
+        int lo = base64Value(guid[i + 1]);
+        if (hi < 0 || lo < 0)
+            return {};
+        int n = (hi << 6) | lo;
+        hex[oi + 0] = kBase16[(n >> 8) & 0xF];
+        hex[oi + 1] = kBase16[(n >> 4) & 0xF];
+        hex[oi + 2] = kBase16[n & 0xF];
+        oi += 3;
+    }
+
+    std::string uuid;
+    uuid.reserve(36);
+    uuid.append(hex + 1, 8);
+    uuid += '-';
+    uuid.append(hex + 9, 4);
+    uuid += '-';
+    uuid.append(hex + 13, 4);
+    uuid += '-';
+    uuid.append(hex + 17, 4);
+    uuid += '-';
+    uuid.append(hex + 21, 12);
+    return uuid;
+}
+
+// Parse Name, GlobalId and the expanded 128-bit UUID for every element that
+// has a mesh and store them in model.elementIdentities keyed by expressID.
+void LoadIfcIdentities(const webifc::parsing::IfcLoader& loader, IFCModel& model) {
+    model.elementIdentities.clear();
+
+    for (const auto& mesh : model.meshes) {
+        uint32_t expressID = mesh.expressID;
+        if (expressID == 0 || model.elementIdentities.count(expressID))
+            continue;
+
+        IFCIdentity ident;
+        // IfcRoot: Arg 0 = GlobalId, Arg 2 = Name. Non-root entities (e.g.
+        // geometry resources) have no such attributes and yield empty strings.
+        loader.MoveToArgumentOffset(expressID, 0);
+        std::string rawGlobalId = ReadOptionalStringArg(loader);
+        ident.originalGuid = ExpandIfcGuid(rawGlobalId);
+        if (!ident.originalGuid.empty())
+            ident.globalId = std::move(rawGlobalId);
+
+        loader.MoveToArgumentOffset(expressID, 2);
+        ident.name = ReadOptionalStringArg(loader);
+
+        if (ident.name.empty() && ident.globalId.empty())
+            continue;
+        model.elementIdentities.emplace(expressID, std::move(ident));
     }
 }
 

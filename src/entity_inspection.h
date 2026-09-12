@@ -21,8 +21,13 @@ bool RayAABBIntersect(const glm::dvec3& origin, const glm::dvec3& dir, const glm
 size_t HitTest(HDC hDC, HGLRC hGLRC, IFCModel& model, int screenX, int screenY, int width, int height);
 
 // Render the entity property popup overlay at the cursor position.
+// copyFlash highlights the clipboard hint after a successful copy.
 // Returns true if anything was drawn.
 bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex, bool darkMode,
-                       const POINT& cursorPos, int width, int height);
+                       const POINT& cursorPos, int width, int height, bool copyFlash);
+
+// Copy the full, untruncated property text of an entity to the Windows
+// clipboard (CF_UNICODETEXT). Returns true on success.
+bool CopyEntityPropertiesToClipboard(HWND hwnd, const IFCModel& model, const IFCModelMesh& mesh, size_t meshIndex);
 
 } // namespace wlx_ifc

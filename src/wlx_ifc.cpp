@@ -871,13 +871,15 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
     webifc::parsing::IfcLoader mainLoader(ifc_shared::TAPE_SIZE, ifc_shared::MEMORY_LIMIT, ifc_shared::LINEWRITER_BUF,
                                           schemaManager);
 
-    mainLoader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
+    if (!mainLoader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
         if (sourceOffset >= content.size())
             return 0;
         uint32_t length = static_cast<uint32_t>((std::min)(content.size() - sourceOffset, destSize));
         memcpy(dest, &content[sourceOffset], length);
         return length;
-    });
+    })) {
+        return false;
+    }
 
     // ---- Collect element IDs from all types (single-threaded) ----
     size_t totalElements = 0;
@@ -1009,6 +1011,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
         try {
             LoadIfcUnits(mainLoader, model);
             LoadIfcProperties(mainLoader, model);
+            LoadIfcIdentities(mainLoader, model);
         } catch (const std::bad_alloc&) {
         } catch (...) {
         }
@@ -1080,6 +1083,7 @@ struct PluginState {
     size_t hoveredMeshIndex = SIZE_MAX;
     bool showPopup = false; // show property popup on hover (toggle with 'B')
     POINT cursorPos{};
+    DWORD copyFlashTick = 0; // GetTickCount() when properties were copied (popup hint flash)
     bool showLog = false; // show diagnostics log overlay (toggle with 'D')
 };
 
@@ -1649,8 +1653,9 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool
 
     if (!skipOverlays && overlayDC && s->showPopup && s->hoveredMeshIndex != SIZE_MAX &&
         s->hoveredMeshIndex < s->model.meshes.size()) {
+        bool copyFlash = s->copyFlashTick != 0 && GetTickCount() - s->copyFlashTick < 1500;
         RenderEntityPopup(overlayDC, s->model, s->model.meshes[s->hoveredMeshIndex], s->hoveredMeshIndex, s->darkMode,
-                          s->cursorPos, s->width, s->height);
+                          s->cursorPos, s->width, s->height, copyFlash);
     }
 }
 
@@ -1913,6 +1918,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (wParam == 'B') {
             s->showPopup = !s->showPopup;
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (wParam == 'C') {
+            // Copy the full (untruncated) properties of the hovered entity
+            if (s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size()) {
+                if (CopyEntityPropertiesToClipboard(hwnd, s->model, s->model.meshes[s->hoveredMeshIndex],
+                                                    s->hoveredMeshIndex)) {
+                    s->copyFlashTick = GetTickCount();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             return 0;
         }
         if (wParam == 'O') {

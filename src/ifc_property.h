@@ -43,4 +43,9 @@ void LoadIfcUnits(const webifc::parsing::IfcLoader& loader, IFCModel& model);
 // and store them in model.elementProperties keyed by element expressID.
 void LoadIfcProperties(const webifc::parsing::IfcLoader& loader, IFCModel& model);
 
+// Parse Name, GlobalId and the expanded 128-bit UUID for every element that
+// has a mesh in the model and store them in model.elementIdentities keyed by
+// element expressID.
+void LoadIfcIdentities(const webifc::parsing::IfcLoader& loader, IFCModel& model);
+
 } // namespace wlx_ifc
