@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -58,12 +59,35 @@ struct IFCIdentity {
     std::string originalGuid; // expanded 128-bit UUID (36 chars incl. hyphens)
 };
 
+// Node of the spatial entity tree shown in the tree panel. expressID is the
+// IFC expressID of the entity (0 for the synthetic "(Unassigned)" container);
+// ifcType is the web-ifc type code (0 for synthetic nodes); name holds the
+// display text (entity name, or the IFC type name as fallback).
+struct EntityTreeNode {
+    uint32_t expressID = 0;
+    uint32_t ifcType = 0;
+    std::string name;
+    std::vector<EntityTreeNode> children;
+};
+
+// Spatial entity hierarchy: top-level containers (project/site/building/...)
+// that transitively contain meshed elements, plus the elements that have no
+// spatial parent at all (shown under a synthetic "(Unassigned)" node).
+struct EntityTree {
+    std::vector<EntityTreeNode> roots;
+    std::vector<EntityTreeNode> unassigned;
+    bool hasUnassigned = false;
+};
+
 struct IFCModel {
     std::vector<IFCModelMesh> meshes;
     std::unordered_map<uint32_t, std::vector<IFCPropertySet>> elementProperties;
     std::unordered_map<uint32_t, IFCIdentity> elementIdentities;
     std::unordered_map<uint32_t, std::string> unitMap;         // expressID -> display unit
     std::unordered_map<std::string, std::string> projectUnits; // UnitType -> display unit
+    EntityTree entityTree;
+    // Merged AABB per element expressID (accumulated over all its meshes)
+    std::unordered_map<uint32_t, std::pair<glm::dvec3, glm::dvec3>> entityBounds;
     glm::dvec3 bboxMin{1e30};
     glm::dvec3 bboxMax{-1e30};
     glm::dvec3 center{0.0};
@@ -75,6 +99,8 @@ struct IFCModel {
         elementIdentities.clear();
         unitMap.clear();
         projectUnits.clear();
+        entityTree = EntityTree();
+        entityBounds.clear();
         bboxMin = glm::dvec3(1e30);
         bboxMax = glm::dvec3(-1e30);
         center = glm::dvec3(0.0);

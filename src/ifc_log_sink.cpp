@@ -24,12 +24,12 @@ std::shared_ptr<LogRingSink> g_logRing;
 } // namespace
 
 void LogRingSink::clearLog() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     lines_.clear();
 }
 
 std::vector<std::wstring> LogRingSink::snapshot(size_t maxLines) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_);
     std::vector<std::wstring> out;
     const size_t n = std::min(lines_.size(), maxLines);
     out.reserve(n);

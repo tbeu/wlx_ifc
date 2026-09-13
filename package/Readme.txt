@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.2.0.0 for Total Commander
+IFC Viewer plugin 1.3.0.0 for Total Commander
 ===============================================
 
  * License:
@@ -38,23 +38,43 @@ Supported file formats:
 Features:
  o 3-D OpenGL rendering of IFC geometry with lighting
  o Texture support (IfcImageTexture, IfcBlobTexture, IfcPixelTexture)
+ o Entity tree panel showing the spatial structure of the model
+   (Project > Site > Building > Storey > elements); single-click highlights
+   an element in orange, double-click or Enter zooms the view to it. The
+   panel width is adjustable by dragging the splitter seam between the
+   3-D view and the panel.
  o Mouse interaction: left-drag to rotate, right-drag to pan, wheel to zoom
  o Double-click to reset the view
  o Keyboard shortcuts for toggling diagnostics (D), view modes (G),
-   projections (O), properties overlay (B) and status bar (S)
+   projections (O), properties overlay (B), status bar (S) and entity
+   tree (T)
 
 
  * ChangeLog:
 -------------
 
+ o Version 1.3.0.0 (13.09.2026)
+   - added entity tree panel (press T)
+   - added property copy text to clipboard via middle-click
+   - improved property overlay to display name and guid
+   - fixed engine_web-ifc:
+     - geometry: #569, #2154, #2160, #2165, #2167
+     - revolved solids: #2164 (closed solids with voids and correct placements)
+     - profiles: #2139 (hollow rectangle wall thickness), #2141 (T profile
+       flange thickness), #2143 (derived profile voids)
+     - boolean operations: #2156 (intersection of overlapping boxes),
+       #2158 (CSG primitive and faceted BRep voids)
+     - text/string parsing: #2146 (STEP text changes on save/reopen),
+       #2148 (IfcInteger 32-bit truncation), #2150 (unbounded malformed
+       tokens and indices), #2152 (STEP BINARY pixel values)
  o Version 1.2.0.0 (19.08.2026)
    - added diagnostics overlay (press D)
-    - fixed property extraction for IfcComplexProperty
-    - fixed engine_web-ifc:
-      - geometry: #1922, #1995, #2090, #2097, #2098
-      - curves: #2083 (missing triangles in BSpline surface with knots)
-      - boolean void operations: #1206, #1932 (missing triangles)
-      - text/string parsing: #986 (special-character decoding)
+   - fixed property extraction for IfcComplexProperty
+   - fixed engine_web-ifc:
+     - geometry: #1922, #1995, #2090, #2097, #2098
+     - curves: #2083 (missing triangles in BSpline surface with knots)
+     - boolean void operations: #1206, #1932 (missing triangles)
+     - text/string parsing: #986 (special-character decoding)
  o Version 1.1.0.0 (06.07.2026)
    - added entity properties overlay (press B)
    - added status bar with element/vertex/triangle count and memory usage (press S)
@@ -113,7 +133,7 @@ Features:
  o stduuid: UUID library
    - https://github.com/mariusbancila/stduuid
  o WLX Writer's Reference by Christian Ghisler
-   - https://www.ghisler.com/plugins.htm
+   - https://ghisler.github.io/WLX-SDK/
 
 See the Licenses directory for the license terms of each dependency.
 

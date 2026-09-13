@@ -6,9 +6,17 @@
 #include <GL/gl.h>
 
 #include <cstddef>
+#include <string>
+#include <string_view>
+
 #include <glm/glm.hpp>
 
 namespace wlx_ifc {
+
+// Convert a UTF-8 encoded std::string to a Windows wide string.
+// C0/C1 control characters (e.g. from \X\hh escapes with bytes below 0xA0)
+// are dropped so they never render as glyphs.
+std::wstring Utf8ToWide(std::string_view utf8);
 
 // Ray-AABB intersection (slab test). Returns true and sets tMin if the ray
 // intersects the AABB; otherwise returns false.

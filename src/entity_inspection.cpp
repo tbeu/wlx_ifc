@@ -19,7 +19,7 @@ namespace wlx_ifc {
 // Convert a UTF-8 encoded std::string to a Windows wide string.
 // C0/C1 control characters (e.g. from \X\hh escapes with bytes below 0xA0)
 // are dropped so they never render as glyphs in the popup.
-static std::wstring Utf8ToWide(std::string_view utf8) {
+std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty())
         return {};
     int len = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
@@ -148,8 +148,8 @@ static void BuildEntityLines(const IFCModel& model, const IFCModelMesh& mesh, si
         swprintf_s(buf.data(), buf.size(), L"Type: Polyline  |  Vertices: %zu  |  Mesh: %zu / %zu", vertCount,
                    meshIndex + 1, model.meshes.size());
     } else {
-        swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu", triCount,
-                   vertCount, meshIndex + 1, model.meshes.size());
+        swprintf_s(buf.data(), buf.size(), L"Triangles: %zu  |  Vertices: %zu  |  Mesh: %zu / %zu", triCount, vertCount,
+                   meshIndex + 1, model.meshes.size());
     }
     lines.emplace_back(buf.data());
 
@@ -176,9 +176,10 @@ static void BuildEntityLines(const IFCModel& model, const IFCModelMesh& mesh, si
                         countLeaves(c);
                 }
             };
-            for (const auto& pset : it->second)
+            for (const auto& pset : it->second) {
                 for (const auto& p : pset.properties)
                     countLeaves(p);
+            }
         }
 
         for (const auto& pset : it->second) {
@@ -261,7 +262,7 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
         lines.resize(static_cast<size_t>(contentBudget) - 1);
         lines.emplace_back(L"...");
     }
-    lines.emplace_back(copyFlash ? L"Properties copied to clipboard" : L"C: Copy full properties");
+    lines.emplace_back(copyFlash ? L"Properties copied to clipboard" : L"Middle-click: Copy full properties");
 
     // Dynamically size the popup width to the widest line, but keep a usable
     // minimum and never overflow the viewport (leaving a small margin).
@@ -271,8 +272,7 @@ bool RenderEntityPopup(HDC hdc, const IFCModel& model, const IFCModelMesh& mesh,
     for (const auto& line : lines) {
         SIZE sz;
         GetTextExtentPointW(hdc, line.c_str(), static_cast<int>(line.size()), &sz);
-        if (sz.cx > maxTextW)
-            maxTextW = sz.cx;
+        maxTextW = std::max<LONG>(sz.cx, maxTextW);
     }
     SelectObject(hdc, oldFont0);
 

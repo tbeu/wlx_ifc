@@ -6,6 +6,7 @@
 #include <windowsx.h>
 #include <wincodec.h>
 #include <psapi.h>
+#include <commctrl.h>
 #include <GL/gl.h>
 #include <GL/glu.h>
 
@@ -19,6 +20,7 @@
 #include <functional>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -50,6 +52,7 @@
 #include "ifc_model.h"
 #include "ifc_property.h"
 #include "entity_inspection.h"
+#include "entity_tree.h"
 
 using namespace wlx_ifc;
 
@@ -68,6 +71,8 @@ extern HINSTANCE g_hInst;
 static const wchar_t* WND_CLASS = L"WlxIfcGLWndClass";
 static bool g_classRegistered = false;
 static const UINT WM_IFC_LOAD_DONE = WM_APP + 1;
+// Tree view requests a zoom-to on the selected entity (Enter key).
+static const UINT WM_IFC_ZOOM_SELECTED = WM_APP + 2;
 static const UINT_PTR kLogTimerId = 1; // refresh timer for the diagnostics overlay while loading
 static std::thread g_previewThread;    // serialises preview loads — see ListGetPreviewBitmapW
 
@@ -872,12 +877,12 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
                                           schemaManager);
 
     if (!mainLoader.LoadFile([&](char* dest, size_t sourceOffset, size_t destSize) -> uint32_t {
-        if (sourceOffset >= content.size())
-            return 0;
-        uint32_t length = static_cast<uint32_t>((std::min)(content.size() - sourceOffset, destSize));
-        memcpy(dest, &content[sourceOffset], length);
-        return length;
-    })) {
+            if (sourceOffset >= content.size())
+                return 0;
+            uint32_t length = static_cast<uint32_t>((std::min)(content.size() - sourceOffset, destSize));
+            memcpy(dest, &content[sourceOffset], length);
+            return length;
+        })) {
         return false;
     }
 
@@ -1012,6 +1017,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
             LoadIfcUnits(mainLoader, model);
             LoadIfcProperties(mainLoader, model);
             LoadIfcIdentities(mainLoader, model);
+            BuildEntityTree(mainLoader, schemaManager, model);
         } catch (const std::bad_alloc&) {
         } catch (...) {
         }
@@ -1025,6 +1031,7 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 
     model.computeBounds();
     model.computeMeshBounds();
+    ComputeEntityBounds(model);
 
     // Detect sharp edges across all meshes (cross-mesh aware).
     ComputeSharpEdges(model);
@@ -1037,17 +1044,26 @@ static bool LoadIfcGeometry(const wchar_t* filePath, IFCModel& model, HWND listW
 /* ------------------------------------------------------------------ */
 
 struct PluginState {
-    IFCModel model;
-
     // OpenGL context
     HGLRC hGLRC = nullptr;
     HDC hDC = nullptr;
 
-    // Appearance
-    bool darkMode = true;
-    // Visual mode cycled by key G: 0=faces only, 1=faces+sharp edges, 2=wireframe, 3=faces+all edges.
-    uint8_t visMode = 0;
-    bool ortho = false;
+    // Statistics (status bar)
+    double loadTimeMs = 0.0;
+    uint64_t peakMemory = 0;
+
+    // Hover/entity inspection
+    size_t hoveredMeshIndex = SIZE_MAX;
+
+    // Entity tree panel (toggle with 'T')
+    HWND hwndTree = nullptr;
+    WNDPROC treeOldProc = nullptr;
+    double dpiScale = 1.0;          // LOGPIXELSX / 96
+
+    // Background loading
+    std::thread loadThread;
+
+    IFCModel model;
 
     // Camera
     float rotX = 30.0f, rotY = -45.0f;
@@ -1056,35 +1072,51 @@ struct PluginState {
     int width = 1, height = 1;
 
     // Drag state
-    bool dragging = false;
     int dragButton = 0; // 1=left, 2=middle, 3=right
-    POINT dragStart{};
     float dragRotX = 0, dragRotY = 0;
     float dragPanX = 0, dragPanY = 0;
 
-    // Background loading
-    std::thread loadThread;
     // Load state: 0 = running, 1 = cancel requested (destroyer owns cleanup),
     //             2 = thread done (thread posted message, UI owns cleanup)
     std::atomic<int> loadState{0};
     std::atomic<uint32_t> loadGen{0}; // generation counter to discard stale messages
-    bool loading = false;             // true while background thread is running
-    bool loadFailed = false;          // true if loading finished with no geometry
 
-    // Status bar (toggled by key S)
-    bool showStatusBar = false;
-    double loadTimeMs = 0.0;
-    uint64_t peakMemory = 0;
     uint32_t elementCount = 0;
     uint32_t vertexCount = 0;
     uint32_t triangleCount = 0;
-
-    // Hover/entity inspection
-    size_t hoveredMeshIndex = SIZE_MAX;
-    bool showPopup = false; // show property popup on hover (toggle with 'B')
-    POINT cursorPos{};
     DWORD copyFlashTick = 0; // GetTickCount() when properties were copied (popup hint flash)
-    bool showLog = false; // show diagnostics log overlay (toggle with 'D')
+
+    int treeWidth = 300;            // current panel width (client pixels)
+    int treeGrab = 6;               // splitter grab strip width (DPI-scaled)
+    int dragTreeWidth = 0;          // treeWidth at splitter drag start
+    uint32_t selectedExpressID = 0; // persistent tree selection (expressID)
+
+    POINT dragStart{};
+    POINT cursorPos{};
+
+    // Appearance
+    bool darkMode = true;
+    // Visual mode cycled by key G: 0=faces only, 1=faces+sharp edges, 2=wireframe, 3=faces+all edges.
+    uint8_t visMode = 0;
+    bool ortho = false;
+
+    bool dragging = false;
+    bool dragMoved = false;           // drag moved beyond a click (pan/rotate intent)
+    size_t clickHoveredMeshIndex = SIZE_MAX; // entity hovered at mouse-down (for middle-click copy)
+    bool loading = false;             // true while background thread is running
+    bool loadFailed = false;          // true if loading finished with no geometry
+    bool showStatusBar = false;       // toggled by key S
+    bool showPopup = false;           // show property popup on hover (toggle with 'B')
+    bool showLog = false;             // show diagnostics log overlay (toggle with 'D')
+    bool showTree = false;
+    bool splitting = false;           // splitter drag in progress
+    bool populatingTree = false;      // guard against TVN_SELCHANGED during populate
+
+    // Width of the OpenGL client area (full width minus the tree panel).
+    [[nodiscard]] int glWidth() const {
+        int w = width - (showTree ? treeWidth : 0);
+        return w > 0 ? w : 1;
+    }
 };
 
 /* ------------------------------------------------------------------ */
@@ -1349,7 +1381,7 @@ static void SetupProjection(PluginState* s) {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    double aspect = (s->height > 0) ? static_cast<double>(s->width) / s->height : 1.0;
+    double aspect = (s->height > 0) ? static_cast<double>(s->glWidth()) / s->height : 1.0;
     double dist = s->model.radius * 3.0 / s->zoom;
     double nearP = dist * 0.01;
     double farP = dist * 100.0;
@@ -1369,6 +1401,7 @@ static void RenderStatusBar(HWND hwnd, PluginState* s) {
     const int sbHeight = 23;
     int sbTop = s->height - sbHeight;
     sbTop = std::max(sbTop, 0);
+    const int glW = s->glWidth();
 
     // Get DC for this window and render text overlay
     HDC hdc = GetDC(hwnd);
@@ -1379,7 +1412,7 @@ static void RenderStatusBar(HWND hwnd, PluginState* s) {
 
     // Background
     HBRUSH sbBg = CreateSolidBrush(s->darkMode ? RGB(45, 45, 45) : RGB(240, 240, 240));
-    RECT sbRect = {0, sbTop, s->width, s->height};
+    RECT sbRect = {0, sbTop, glW, s->height};
     FillRect(hdc, &sbRect, sbBg);
     DeleteObject(sbBg);
 
@@ -1387,7 +1420,7 @@ static void RenderStatusBar(HWND hwnd, PluginState* s) {
     HPEN sbPen = CreatePen(PS_SOLID, 1, s->darkMode ? RGB(80, 80, 80) : RGB(180, 180, 180));
     HPEN oldPen = (HPEN)SelectObject(hdc, sbPen);
     MoveToEx(hdc, 0, sbTop, nullptr);
-    LineTo(hdc, s->width, sbTop);
+    LineTo(hdc, glW, sbTop);
     SelectObject(hdc, oldPen);
     DeleteObject(sbPen);
 
@@ -1416,16 +1449,37 @@ static void RenderStatusBar(HWND hwnd, PluginState* s) {
     }
 
     // Left side: View mode, Elements, Vertices, Triangles
-    RECT leftRect = {8, sbTop, s->width / 2, s->height};
+    RECT leftRect = {8, sbTop, glW / 2, s->height};
     swprintf_s(buf, L"%s  |  Elements: %u  |  Vertices: %u  |  Triangles: %u", modeStr, s->elementCount, s->vertexCount,
                s->triangleCount);
     DrawTextW(hdc, buf, -1, &leftRect, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     // Right side: Peak Memory, Load Time
-    RECT rightRect = {s->width / 2, sbTop, s->width - 8, s->height};
+    RECT rightRect = {glW / 2, sbTop, glW - 8, s->height};
     double memMB = static_cast<double>(s->peakMemory) / (1024.0 * 1024.0);
     swprintf_s(buf, L"Peak Memory: %.1f MB  |  Load Time: %.1f ms", memMB, s->loadTimeMs);
     DrawTextW(hdc, buf, -1, &rightRect, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_RIGHT);
+}
+
+// Render the splitter seam between the GL area and the tree panel so the
+// resize grab zone is visible.
+static void RenderTreeSeparator(HWND hwnd, PluginState* s) {
+    int x = s->glWidth() - 1;
+    if (x < 0)
+        return;
+
+    HDC hdc = GetDC(hwnd);
+    if (!hdc)
+        return;
+
+    auto releaseDC = gsl::finally([&]() { ReleaseDC(hwnd, hdc); });
+
+    HPEN sepPen = CreatePen(PS_SOLID, 1, s->darkMode ? RGB(70, 70, 70) : RGB(150, 150, 150));
+    HPEN oldPen = (HPEN)SelectObject(hdc, sepPen);
+    MoveToEx(hdc, x, 0, nullptr);
+    LineTo(hdc, x, s->height);
+    SelectObject(hdc, oldPen);
+    DeleteObject(sepPen);
 }
 
 // Render the captured engine diagnostics as a panel overlay in the top-left
@@ -1452,7 +1506,7 @@ static void RenderLogOverlay(HWND hwnd, PluginState* s) {
     const size_t shownStart = lines.size() > kMaxRows ? lines.size() - kMaxRows : 0;
     const int bodyRows = static_cast<int>(lines.size() - shownStart);
 
-    int panelW = s->width;
+    int panelW = s->glWidth();
     int panelH = pad + headerH + bodyRows * lineH + pad;
 
     // Panel background + border
@@ -1490,10 +1544,11 @@ static void RenderLogOverlay(HWND hwnd, PluginState* s) {
             // Colour-code by severity prefix.
             const std::wstring& line = lines[i];
             COLORREF textColor = s->darkMode ? RGB(210, 210, 210) : RGB(60, 60, 60);
-            if (line.find(L"[warning]") != std::wstring::npos)
+            if (line.find(L"[warning]") != std::wstring::npos) {
                 textColor = RGB(230, 170, 60);
-            else if (line.find(L"[error]") != std::wstring::npos)
+            } else if (line.find(L"[error]") != std::wstring::npos) {
                 textColor = RGB(230, 90, 90);
+            }
             SetTextColor(hdc, textColor);
 
             RECT lineRect = {pad, y, panelW - pad, y + lineH};
@@ -1508,16 +1563,17 @@ static void RenderLogOverlay(HWND hwnd, PluginState* s) {
 // open and a file is loading. The timer is stopped as soon as loading ends or the
 // overlay is closed.
 static void UpdateLogTimer(HWND hwnd, PluginState* s) {
-    if (s->loading && s->showLog)
+    if (s->loading && s->showLog) {
         SetTimer(hwnd, kLogTimerId, 250, nullptr);
-    else
+    } else {
         KillTimer(hwnd, kLogTimerId);
+    }
 }
 
 static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool skipOverlays = false) {
     wglMakeCurrent(s->hDC, s->hGLRC);
 
-    glViewport(0, 0, s->width, s->height);
+    glViewport(0, 0, s->glWidth(), s->height);
     SetupProjection(s);
 
     float bg = s->darkMode ? 0.2f : 0.85f;
@@ -1606,6 +1662,47 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool
         glEnable(GL_BLEND);
     }
 
+    // ---- Tree selection highlight overlay (orange) ----
+    // Drawn before the hover highlight so green hover stays on top when both
+    // are active.
+    if (!skipOverlays && s->selectedExpressID != 0) {
+        auto drawSelected = [&]() {
+            for (const auto& mesh : s->model.meshes) {
+                if (mesh.expressID != s->selectedExpressID)
+                    continue;
+                if (mesh.vertices.empty() || mesh.indices.empty() || mesh.isPolyline)
+                    continue;
+                glEnableClientState(GL_VERTEX_ARRAY);
+                glVertexPointer(3, GL_FLOAT, 6 * sizeof(float), mesh.vertices.data());
+                glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(mesh.indices.size()), GL_UNSIGNED_INT,
+                               mesh.indices.data());
+                glDisableClientState(GL_VERTEX_ARRAY);
+            }
+        };
+
+        glDisable(GL_LIGHTING);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-1.0f, -1.0f);
+        glDepthFunc(GL_LEQUAL);
+
+        // Semi-transparent orange fill
+        glColor4f(1.0f, 0.55f, 0.0f, 0.25f);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        drawSelected();
+
+        // Outline in darker orange
+        glColor4f(0.9f, 0.45f, 0.0f, 0.7f);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glLineWidth(2.0f);
+        drawSelected();
+        glLineWidth(1.0f);
+
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDepthFunc(GL_LESS);
+        glEnable(GL_LIGHTING);
+        glPolygonMode(GL_FRONT_AND_BACK, wireframe ? GL_LINE : GL_FILL);
+    }
+
     // ---- Hover highlight overlay (green semi-transparent) ----
     if (!skipOverlays && s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size()) {
         const auto& hmesh = s->model.meshes[s->hoveredMeshIndex];
@@ -1648,6 +1745,9 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool
     if (!skipOverlays && s->showStatusBar)
         RenderStatusBar(hwnd, s);
 
+    if (!skipOverlays && s->showTree)
+        RenderTreeSeparator(hwnd, s);
+
     if (!skipOverlays && s->showLog)
         RenderLogOverlay(hwnd, s);
 
@@ -1655,7 +1755,7 @@ static void RenderScene(HWND hwnd, PluginState* s, HDC overlayDC = nullptr, bool
         s->hoveredMeshIndex < s->model.meshes.size()) {
         bool copyFlash = s->copyFlashTick != 0 && GetTickCount() - s->copyFlashTick < 1500;
         RenderEntityPopup(overlayDC, s->model, s->model.meshes[s->hoveredMeshIndex], s->hoveredMeshIndex, s->darkMode,
-                          s->cursorPos, s->width, s->height, copyFlash);
+                          s->cursorPos, s->glWidth(), s->height, copyFlash);
     }
 }
 
@@ -1721,6 +1821,226 @@ static void ResetCamera(PluginState* s) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Entity tree panel                                                 */
+/* ------------------------------------------------------------------ */
+
+static LRESULT CALLBACK TreeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+// Create the SysTreeView32 child window on first use, subclass it and apply
+// classic dark-mode colors (the plugin has no comctl32 v6 manifest, so the
+// tree is unthemed and TVM_SET*COLOR messages work).
+static void EnsureTreeWindow(HWND parent, PluginState* s) {
+    if (s->hwndTree)
+        return;
+
+    HWND hwndTree =
+        CreateWindowExW(0, WC_TREEVIEWW, L"",
+                        WS_CHILD | WS_TABSTOP | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS, 0,
+                        0, 100, 100, parent, nullptr, g_hInst, nullptr);
+    if (!hwndTree)
+        return;
+
+    s->hwndTree = hwndTree;
+    s->treeOldProc =
+        reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwndTree, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&TreeWndProc)));
+
+    TreeView_SetBkColor(hwndTree, s->darkMode ? RGB(40, 40, 40) : GetSysColor(COLOR_WINDOW));
+    TreeView_SetTextColor(hwndTree, s->darkMode ? RGB(210, 210, 210) : GetSysColor(COLOR_WINDOWTEXT));
+    SendMessageW(hwndTree, TVM_SETLINECOLOR, 0, s->darkMode ? RGB(80, 80, 80) : CLR_DEFAULT);
+}
+
+// Insert one EntityTreeNode (and its children) into the tree view.
+static void InsertTreeNode(PluginState* s, const EntityTreeNode& node, HTREEITEM parent) {
+    std::wstring text = Utf8ToWide(node.name);
+    if (text.empty()) {
+        wchar_t buf[64];
+        swprintf_s(buf, L"#%u", node.expressID);
+        text = buf;
+    }
+
+    TVINSERTSTRUCTW ins{};
+    ins.hParent = parent;
+    ins.hInsertAfter = TVI_LAST;
+    ins.itemex.mask = TVIF_TEXT | TVIF_PARAM;
+    ins.itemex.pszText = const_cast<LPWSTR>(text.c_str());
+    ins.itemex.lParam = node.expressID;
+    auto hItem =
+        reinterpret_cast<HTREEITEM>(SendMessageW(s->hwndTree, TVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&ins)));
+    if (!hItem)
+        return;
+
+    for (const auto& child : node.children)
+        InsertTreeNode(s, child, hItem);
+
+    if (!node.children.empty())
+        TreeView_Expand(s->hwndTree, hItem, TVE_EXPAND);
+}
+
+// Rebuild the tree contents from model.entityTree.
+static void PopulateTree(PluginState* s) {
+    if (!s->hwndTree)
+        return;
+
+    // Re-apply colors — dark mode may have changed since creation.
+    TreeView_SetBkColor(s->hwndTree, s->darkMode ? RGB(40, 40, 40) : GetSysColor(COLOR_WINDOW));
+    TreeView_SetTextColor(s->hwndTree, s->darkMode ? RGB(210, 210, 210) : GetSysColor(COLOR_WINDOWTEXT));
+    SendMessageW(s->hwndTree, TVM_SETLINECOLOR, 0, s->darkMode ? RGB(80, 80, 80) : CLR_DEFAULT);
+
+    s->populatingTree = true;
+    SendMessageW(s->hwndTree, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(s->hwndTree);
+
+    for (const auto& root : s->model.entityTree.roots)
+        InsertTreeNode(s, root, TVI_ROOT);
+
+    if (s->model.entityTree.hasUnassigned) {
+        std::wstring text = L"(Unassigned)";
+        TVINSERTSTRUCTW ins{};
+        ins.hParent = TVI_ROOT;
+        ins.hInsertAfter = TVI_LAST;
+        ins.itemex.mask = TVIF_TEXT | TVIF_PARAM;
+        ins.itemex.pszText = const_cast<LPWSTR>(text.c_str());
+        ins.itemex.lParam = 0;
+        auto hUn =
+            reinterpret_cast<HTREEITEM>(SendMessageW(s->hwndTree, TVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&ins)));
+        for (const auto& child : s->model.entityTree.unassigned)
+            InsertTreeNode(s, child, hUn);
+        if (hUn && !s->model.entityTree.unassigned.empty())
+            TreeView_Expand(s->hwndTree, hUn, TVE_EXPAND);
+    }
+
+    SendMessageW(s->hwndTree, WM_SETREDRAW, TRUE, 0);
+    s->populatingTree = false;
+}
+
+// Toggle the entity tree panel on/off (key 'T').
+static void ToggleTreePanel(HWND hwnd, PluginState* s) {
+    s->showTree = !s->showTree;
+
+    if (s->showTree) {
+        EnsureTreeWindow(hwnd, s);
+        if (!s->hwndTree) {
+            // Tree control could not be created — revert to hidden state.
+            s->showTree = false;
+            return;
+        }
+        PopulateTree(s);
+        MoveWindow(s->hwndTree, s->glWidth(), 0, s->treeWidth, s->height, TRUE);
+        ShowWindow(s->hwndTree, SW_SHOW);
+    } else {
+        if (s->hwndTree)
+            ShowWindow(s->hwndTree, SW_HIDE);
+        SetFocus(hwnd);
+    }
+
+    if (s->hGLRC) {
+        wglMakeCurrent(s->hDC, s->hGLRC);
+        glViewport(0, 0, s->glWidth(), s->height);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Center the camera on the selected entity and zoom so it fills the viewport.
+// Matches the transform chain of RenderScene: modelview = T(pan) * RotX * RotY * T(-center),
+// so a point p lands at view-space RotX(RotY(p - center)) + pan; setting pan =
+// -(RotX(RotY(c - center))).xy centers the entity. The zoom uses the same
+// half-angle as SetupProjection (45° perspective => tan(22.5°)), so it works
+// for both perspective and orthographic projection.
+static void ZoomToEntity(PluginState* s) {
+    if (s->selectedExpressID == 0)
+        return;
+
+    auto it = s->model.entityBounds.find(s->selectedExpressID);
+    if (it == s->model.entityBounds.end())
+        return;
+
+    const glm::dvec3& bmin = it->second.first;
+    const glm::dvec3& bmax = it->second.second;
+    glm::dvec3 c = (bmin + bmax) * 0.5;
+    double r = glm::length(bmax - bmin) * 0.5;
+    r = std::max(r, s->model.radius * 1e-4);
+
+    // 5 % margin so the entity does not touch the viewport edges (and float
+    // rounding cannot push it just outside the exact-fit zoom).
+    double zoom = s->model.radius * 3.0 * std::tan(glm::radians(22.5)) / r * 0.95;
+    s->zoom = static_cast<float>(std::clamp(zoom, 0.01, 1000.0));
+
+    glm::dvec3 v = c - s->model.center;
+    double cy = std::cos(glm::radians(static_cast<double>(s->rotY)));
+    double sy = std::sin(glm::radians(static_cast<double>(s->rotY)));
+    double cx = std::cos(glm::radians(static_cast<double>(s->rotX)));
+    double sx = std::sin(glm::radians(static_cast<double>(s->rotX)));
+
+    // RotY first, then RotX — same order as the RenderScene matrix chain.
+    double x1 = cy * v.x + sy * v.z;
+    double z1 = -sy * v.x + cy * v.z;
+    double y2 = cx * v.y - sx * z1;
+
+    s->panX = static_cast<float>(-x1);
+    s->panY = static_cast<float>(-y2);
+}
+
+// Subclassed window proc of the SysTreeView32 control. Forwards the plugin
+// shortcut keys to the GL window, zooms on Enter, closes the panel on Escape,
+// starts a splitter drag from its left edge, and passes everything else
+// through to the native tree view proc.
+static LRESULT CALLBACK TreeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    HWND parent = GetParent(hwnd);
+    auto* s = reinterpret_cast<PluginState*>(GetWindowLongPtrW(parent, GWLP_USERDATA));
+    if (!s)
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+    switch (msg) {
+    case WM_KEYDOWN: {
+        UINT key = static_cast<UINT>(wParam);
+        if (key == 'G' || key == 'B' || key == 'O' || key == 'S' || key == 'D' || key == 'T') {
+            PostMessageW(parent, WM_KEYDOWN, wParam, lParam);
+            return 0;
+        }
+        if (key == VK_RETURN) {
+            // Enter zooms to the selected entity (same as double-click).
+            PostMessageW(parent, WM_IFC_ZOOM_SELECTED, 0, 0);
+            return 0;
+        }
+        if (key == VK_ESCAPE) {
+            ToggleTreePanel(parent, s);
+            return 0;
+        }
+        break;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            // The left edge of the tree is part of the splitter grab zone.
+            if (pt.x <= s->treeGrab) {
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam);
+        if (x <= s->treeGrab) {
+            // Forward to the GL window in parent coordinates to start a
+            // splitter drag; SetCapture in the parent routes the subsequent
+            // mouse moves/release there.
+            POINT pt = {x, GET_Y_LPARAM(lParam)};
+            MapWindowPoints(hwnd, parent, &pt, 1);
+            SendMessageW(parent, WM_LBUTTONDOWN, wParam, MAKELPARAM(pt.x, pt.y));
+            return 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    return CallWindowProcW(s->treeOldProc, hwnd, msg, wParam, lParam);
+}
+
+/* ------------------------------------------------------------------ */
 /*  Window procedure                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -1735,9 +2055,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         s->height = HIWORD(lParam);
         s->width = std::max(s->width, 1);
         s->height = std::max(s->height, 1);
+        if (s->treeWidth > s->width - 2 * s->treeGrab)
+            s->treeWidth = std::max(2 * s->treeGrab, s->width - 2 * s->treeGrab);
+        if (s->hwndTree && s->showTree)
+            MoveWindow(s->hwndTree, s->glWidth(), 0, s->treeWidth, s->height, TRUE);
         if (s->hGLRC) {
             wglMakeCurrent(s->hDC, s->hGLRC);
-            glViewport(0, 0, s->width, s->height);
+            glViewport(0, 0, s->glWidth(), s->height);
             SetupProjection(s);
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1802,14 +2126,81 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
 
+    /* ---- entity tree notifications ---- */
+    case WM_NOTIFY: {
+        if (!s)
+            break;
+        const auto* nmhdr = reinterpret_cast<NMHDR*>(lParam);
+        if (!nmhdr || nmhdr->hwndFrom != s->hwndTree)
+            break;
+
+        switch (nmhdr->code) {
+        case TVN_SELCHANGED: {
+            if (s->populatingTree)
+                break;
+            // Read the new item's lParam directly from the notification
+            // instead of sending a re-entrant TVM_GETITEM into the tree
+            // while it is still processing the mouse message.
+            const auto* tvn = reinterpret_cast<NMTREEVIEWW*>(lParam);
+            s->selectedExpressID = static_cast<uint32_t>(tvn->itemNew.lParam);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        case NM_DBLCLK: {
+            // The tree selects an item on mouse-down, so by the time the
+            // double-click notification arrives the selection already holds
+            // the double-clicked item. Zoom to it (no-op for containers and
+            // the synthetic "(Unassigned)" node).
+            ZoomToEntity(s);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        }
+        default:
+            break;
+        }
+        return 0;
+    }
+
+    /* ---- splitter cursor ---- */
+    case WM_SETCURSOR: {
+        if (!s)
+            break;
+        if (LOWORD(lParam) == HTCLIENT && s->showTree) {
+            if (s->splitting) {
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (pt.x >= s->glWidth() - s->treeGrab && pt.x <= s->glWidth()) {
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+        }
+        break;
+    }
+
     /* ---- mouse rotation (left drag) ---- */
     case WM_LBUTTONDOWN: {
         if (!s)
             break;
+        int x = GET_X_LPARAM(lParam);
+        // Start a splitter drag instead of a rotate drag in the grab strip.
+        if (s->showTree && x >= s->glWidth() - s->treeGrab) {
+            s->splitting = true;
+            s->dragStart = {x, GET_Y_LPARAM(lParam)};
+            s->dragTreeWidth = s->treeWidth;
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            return 0;
+        }
         SetFocus(hwnd);
         s->dragging = true;
+        s->dragMoved = false;
+        s->clickHoveredMeshIndex = s->hoveredMeshIndex;
         s->dragButton = 1;
-        s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        s->dragStart = {x, GET_Y_LPARAM(lParam)};
         s->dragRotX = s->rotX;
         s->dragRotY = s->rotY;
         SetCapture(hwnd);
@@ -1823,6 +2214,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         SetFocus(hwnd);
         s->dragging = true;
+        s->dragMoved = false;
+        s->clickHoveredMeshIndex = s->hoveredMeshIndex;
         s->dragButton = (msg == WM_MBUTTONDOWN) ? 2 : 3;
         s->dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         s->dragPanX = s->panX;
@@ -1837,6 +2230,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         int x = GET_X_LPARAM(lParam);
         int y = GET_Y_LPARAM(lParam);
         s->cursorPos = {x, y};
+
+        // Splitter drag: resize the tree panel.
+        if (s->splitting) {
+            int dx = x - s->dragStart.x;
+            int newW = s->dragTreeWidth - dx;
+            int minW = static_cast<int>(std::min(240.0 * s->dpiScale, s->width / 2.0));
+            int maxW = s->width - static_cast<int>(240.0 * s->dpiScale);
+            newW = std::clamp(newW, std::min(minW, maxW), std::max(minW, maxW));
+            if (newW != s->treeWidth) {
+                s->treeWidth = newW;
+                if (s->hwndTree)
+                    MoveWindow(s->hwndTree, s->glWidth(), 0, s->treeWidth, s->height, TRUE);
+                if (s->hGLRC) {
+                    wglMakeCurrent(s->hDC, s->hGLRC);
+                    glViewport(0, 0, s->glWidth(), s->height);
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
 
         // Request WM_MOUSELEAVE notification to clear hover on mouse exit
         {
@@ -1861,6 +2274,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         int dx = x - s->dragStart.x;
         int dy = y - s->dragStart.y;
+        if (dx != 0 || dy != 0)
+            s->dragMoved = true;
 
         if (s->dragButton == 1) // rotation
         {
@@ -1877,12 +2292,34 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
+    case WM_MBUTTONUP: {
+        if (!s)
+            break;
+        // A middle click without drag movement copies the full properties of
+        // the entity under the cursor. This works even where keyboard
+        // shortcuts are intercepted by the TC lister window.
+        if (!s->dragMoved && !s->splitting && s->clickHoveredMeshIndex != SIZE_MAX &&
+            s->clickHoveredMeshIndex < s->model.meshes.size()) {
+            if (CopyEntityPropertiesToClipboard(hwnd, s->model, s->model.meshes[s->clickHoveredMeshIndex],
+                                                s->clickHoveredMeshIndex)) {
+                s->copyFlashTick = GetTickCount();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        s->dragging = false;
+        s->dragMoved = false;
+        ReleaseCapture();
+        return 0;
+    }
+
     case WM_LBUTTONUP:
-    case WM_MBUTTONUP:
     case WM_RBUTTONUP: {
         if (!s)
             break;
+        if (s->splitting)
+            s->splitting = false;
         s->dragging = false;
+        s->dragMoved = false;
         ReleaseCapture();
         return 0;
     }
@@ -1918,17 +2355,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (wParam == 'B') {
             s->showPopup = !s->showPopup;
             InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        if (wParam == 'C') {
-            // Copy the full (untruncated) properties of the hovered entity
-            if (s->hoveredMeshIndex != SIZE_MAX && s->hoveredMeshIndex < s->model.meshes.size()) {
-                if (CopyEntityPropertiesToClipboard(hwnd, s->model, s->model.meshes[s->hoveredMeshIndex],
-                                                    s->hoveredMeshIndex)) {
-                    s->copyFlashTick = GetTickCount();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                }
-            }
             return 0;
         }
         if (wParam == 'O') {
@@ -1986,18 +2412,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        if (wParam == 'T') {
+            ToggleTreePanel(hwnd, s);
+            return 0;
+        }
         break;
     }
 
     case WM_TIMER:
         if (wParam == kLogTimerId && s) {
             // Refresh the overlay while loading; stop the timer once loading finishes.
-            if (s->loading && s->showLog)
+            if (s->loading && s->showLog) {
                 InvalidateRect(hwnd, nullptr, FALSE);
-            else
+            } else {
                 KillTimer(hwnd, kLogTimerId);
+            }
         }
         return 0;
+
+    case WM_IFC_ZOOM_SELECTED: {
+        // Enter pressed in the tree: zoom to the selected entity.
+        if (!s)
+            break;
+        ZoomToEntity(s);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
 
     case WM_IFC_LOAD_DONE: {
         if (!s)
@@ -2011,12 +2451,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (s->loadThread.joinable())
             s->loadThread.join();
         s->loading = false;
+        s->selectedExpressID = 0;
         UpdateLogTimer(hwnd, s);
 
         if (s->model.meshes.empty()) {
             s->loadFailed = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        }
+
+        // Repopulate and re-show the tree panel (hidden while loading).
+        if (s->hwndTree && s->showTree) {
+            PopulateTree(s);
+            MoveWindow(s->hwndTree, s->glWidth(), 0, s->treeWidth, s->height, TRUE);
+            ShowWindow(s->hwndTree, SW_SHOW);
         }
 
         // Now create GL context and render
@@ -2035,6 +2483,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_NCDESTROY:
         if (s) {
+            // Restore the tree's original window proc before the subclass proc
+            // can be called with a dangling parent/userdata.
+            if (s->hwndTree && s->treeOldProc) {
+                SetWindowLongPtrW(s->hwndTree, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(s->treeOldProc));
+                s->hwndTree = nullptr;
+                s->treeOldProc = nullptr;
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             // Try to transition 0 (running) → 1 (cancel).
             // If successful, the thread will delete s when it finishes.
@@ -2167,8 +2622,19 @@ static void LoadThreadProc(HWND hwnd, const std::wstring& filePath, PluginState*
     // else: state was 2 (ListLoadNextW pre-empted us) — do nothing, caller owns s
 }
 
+// Initialize common controls once per process (the DLL loads into the TC
+// process, so a static guard suffices).
+static void EnsureCommonControls() {
+    static std::once_flag initFlag;
+    std::call_once(initFlag, []() {
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TREEVIEW_CLASSES};
+        InitCommonControlsEx(&icc);
+    });
+}
+
 HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags) {
     EnsureClassRegistered();
+    EnsureCommonControls();
 
     auto* s = new (std::nothrow) PluginState();
     if (!s)
@@ -2183,8 +2649,24 @@ HWND __stdcall ListLoadW(HWND ParentWin, WCHAR* FileToLoad, int ShowFlags) {
     s->width = std::max(s->width, 1);
     s->height = std::max(s->height, 1);
 
-    HWND hwnd = CreateWindowExW(0, WND_CLASS, L"", WS_CHILD | WS_VISIBLE, 0, 0, s->width, s->height, ParentWin, nullptr,
-                                g_hInst, nullptr);
+    HDC dpiDC = GetDC(ParentWin);
+    if (dpiDC) {
+        s->dpiScale = GetDeviceCaps(dpiDC, LOGPIXELSX) / 96.0;
+        if (s->dpiScale <= 0.0)
+            s->dpiScale = 1.0;
+        ReleaseDC(ParentWin, dpiDC);
+    }
+    s->treeGrab = std::max(4, static_cast<int>(6 * s->dpiScale));
+    int treeMinW = static_cast<int>(240 * s->dpiScale);
+    int treeMaxW = static_cast<int>(500 * s->dpiScale);
+    s->treeWidth = std::clamp(s->width / 4, treeMinW, std::max(treeMinW, treeMaxW));
+
+    // WS_CLIPCHILDREN keeps the parent's GDI painting and the SwapBuffers
+    // blit out of the tree child's area. Without it every GL repaint (e.g.
+    // each mouse move with the properties popup on) wipes the tree's pixels
+    // and makes it flicker.
+    HWND hwnd = CreateWindowExW(0, WND_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, s->width, s->height,
+                                ParentWin, nullptr, g_hInst, nullptr);
 
     if (!hwnd) {
         delete s;
@@ -2248,6 +2730,12 @@ int __stdcall ListLoadNextW([[maybe_unused]] HWND ParentWin, HWND PluginWin, WCH
     s->peakMemory = 0;
     s->loadTimeMs = 0.0;
     s->model.clear();
+    s->selectedExpressID = 0;
+    s->hoveredMeshIndex = SIZE_MAX;
+    // Hide the tree while loading (its contents are stale) — re-shown in
+    // WM_IFC_LOAD_DONE.
+    if (s->hwndTree && s->showTree)
+        ShowWindow(s->hwndTree, SW_HIDE);
     uint32_t gen = ++s->loadGen;
     std::wstring path(FileToLoad);
     s->loadThread = std::thread(LoadThreadProc, PluginWin, std::move(path), s, gen);
@@ -2288,7 +2776,7 @@ int __stdcall ListSendCommand(HWND ListWin, int Command, [[maybe_unused]] int Pa
     case lc_copy: {
         // Read current OpenGL framebuffer
         wglMakeCurrent(s->hDC, s->hGLRC);
-        int w = s->width;
+        int w = s->glWidth();
         int h = s->height;
         if (w <= 0 || h <= 0)
             return LISTPLUGIN_ERROR;

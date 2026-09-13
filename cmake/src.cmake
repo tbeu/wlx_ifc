@@ -10,12 +10,14 @@ add_library(wlx_ifc SHARED
     src/ifc_shared.cpp
     src/ifc_property.cpp
     src/entity_inspection.cpp
+    src/entity_tree.cpp
     src/wlx_ifc.rc
     src/ifc_log_sink.h
     src/ifc_shared.h
     src/ifc_model.h
     src/ifc_property.h
     src/entity_inspection.h
+    src/entity_tree.h
     src/listplug.h
     src/resource.h
 )
@@ -27,7 +29,7 @@ target_include_directories(wlx_ifc PRIVATE
 )
 
 # web-ifc-library is STATIC with PUBLIC include dirs for all FetchContent deps
-target_link_libraries(wlx_ifc PRIVATE web-ifc-library opengl32 glu32 MINIZIP::minizip)
+target_link_libraries(wlx_ifc PRIVATE web-ifc-library opengl32 glu32 comctl32 MINIZIP::minizip)
 
 target_compile_definitions(wlx_ifc PRIVATE
     WIN32 _WINDOWS NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE
