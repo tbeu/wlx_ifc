@@ -1913,6 +1913,36 @@ static void PopulateTree(PluginState* s) {
     s->populatingTree = false;
 }
 
+// Recursively find the tree item whose lParam holds the given expressID.
+// Returns nullptr when no node carries that ID. Recursion depth is bounded by
+// the tree depth built in BuildEntityTree, so it cannot overflow the stack.
+static HTREEITEM FindTreeItemByExpressID(HWND hwndTree, HTREEITEM root, uint32_t expressID) {
+    for (HTREEITEM hItem = TreeView_GetChild(hwndTree, root); hItem;
+         hItem = TreeView_GetNextSibling(hwndTree, hItem)) {
+        TVITEMW item{};
+        item.hItem = hItem;
+        item.mask = TVIF_PARAM;
+        if (TreeView_GetItem(hwndTree, &item) && static_cast<uint32_t>(item.lParam) == expressID)
+            return hItem;
+        HTREEITEM hChild = FindTreeItemByExpressID(hwndTree, hItem, expressID);
+        if (hChild)
+            return hChild;
+    }
+    return nullptr;
+}
+
+// Sync a selection picked in the 3-D view to the entity tree: select the
+// matching node and scroll it into view. A zero expressID clears the tree
+// selection. No-op while the tree panel has never been created.
+static void SyncSelectionToTree(PluginState* s, uint32_t expressID) {
+    if (!s->hwndTree)
+        return;
+    HTREEITEM hItem = expressID == 0 ? nullptr : FindTreeItemByExpressID(s->hwndTree, TVI_ROOT, expressID);
+    TreeView_SelectItem(s->hwndTree, hItem);
+    if (hItem)
+        SendMessageW(s->hwndTree, TVM_ENSUREVISIBLE, 0, reinterpret_cast<LPARAM>(hItem));
+}
+
 // Toggle the entity tree panel on/off (key 'T').
 static void ToggleTreePanel(HWND hwnd, PluginState* s) {
     s->showTree = !s->showTree;
@@ -2318,9 +2348,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         if (s->splitting)
             s->splitting = false;
+        // A left click without drag movement selects the entity under the
+        // cursor and mirrors that selection onto the entity tree; a click on
+        // empty space clears the selection.
+        bool wasLeftClick = !s->dragMoved && s->dragButton == 1;
         s->dragging = false;
         s->dragMoved = false;
         ReleaseCapture();
+        if (wasLeftClick) {
+            uint32_t id = 0;
+            if (s->clickHoveredMeshIndex != SIZE_MAX && s->clickHoveredMeshIndex < s->model.meshes.size())
+                id = s->model.meshes[s->clickHoveredMeshIndex].expressID;
+            s->selectedExpressID = id;
+            SyncSelectionToTree(s, id);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     }
 
