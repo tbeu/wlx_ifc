@@ -78,3 +78,31 @@ target_compile_options(bench_ifc PRIVATE "$<$<EQUAL:${CMAKE_SIZEOF_VOID_P},4>:/a
 set_target_properties(bench_ifc PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
+
+# --- geometry dump tool (links web-ifc-library directly) ---
+add_executable(geomdump src/geomdump.cpp)
+target_include_directories(geomdump PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp/web-ifc
+)
+target_link_libraries(geomdump PRIVATE web-ifc-library)
+target_compile_definitions(geomdump PRIVATE WIN32 _WINDOWS NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+target_compile_options(geomdump PRIVATE "/utf-8")
+set_target_properties(geomdump PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+# --- STEP text round-trip regression tool (engine_web-ifc issue #2146) ---
+add_executable(step_text_test src/step_text_test.cpp)
+target_include_directories(step_text_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp
+    ${engine_web_ifc_SOURCE_DIR}/src/cpp/web-ifc
+)
+target_link_libraries(step_text_test PRIVATE web-ifc-library)
+target_compile_definitions(step_text_test PRIVATE WIN32 _WINDOWS NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+target_compile_options(step_text_test PRIVATE "/utf-8")
+set_target_properties(step_text_test PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)

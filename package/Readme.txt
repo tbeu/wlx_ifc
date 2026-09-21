@@ -1,4 +1,4 @@
-IFC Viewer plugin 1.3.0.0 for Total Commander
+IFC Viewer plugin 1.3.1.0 for Total Commander
 ===============================================
 
  * License:
@@ -53,6 +53,8 @@ Features:
  * ChangeLog:
 -------------
 
+ o Version 1.3.1.0 (21.09.2026)
+   - updated engine_web-ifc to v0.0.78
  o Version 1.3.0.0 (13.09.2026)
    - added entity tree panel (press T)
    - added property copy text to clipboard via middle-click
